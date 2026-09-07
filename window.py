@@ -58,6 +58,7 @@ class QSgdSwmWindow(QMainWindow):
         self.swm_screen_geometry = None
         self.canvas_left = None
         self.canvas_right = None
+        self._canvas_layout = None
         self.init_error = None
         self.iface = iface
         # Cached fixed CRS of SWM service (from capabilities/layer metadata)
@@ -83,7 +84,6 @@ class QSgdSwmWindow(QMainWindow):
         self._project_signals_connected = False
         self._shutting_down = False
         self._probe_loop_active = False
-        self._layer_tree_model = None
         self._trace_wms_debug = False
         self._trace_seq = 0
         self._stereo_canvas_options = None
@@ -101,7 +101,8 @@ class QSgdSwmWindow(QMainWindow):
         if self.init_error:
             return
 
-        # Mount plugin window
+        # Mount plugin window. Composition state must exist before mounting.
+        self.invert_left_right = False
         self.init_error = self.configure_canvases()
         if self.init_error:
             self.iface.messageBar().pushCritical("SWM-3D", self.init_error)
@@ -118,6 +119,8 @@ class QSgdSwmWindow(QMainWindow):
         self.prevent_cursor_from_stereo_display = True
         # Persisted UI option for Z text overlay visibility.
         self._show_z_text_option = True
+        # When True, the main canvas extent rectangle is drawn on stereo canvases.
+        self.show_main_canvas_limits = True
 
         self._load_ui_option_states()
         # Global filter can be removed on close and must be reinstalled on reopen.
@@ -136,12 +139,6 @@ class QSgdSwmWindow(QMainWindow):
         self._canvas_refresh_timer.setSingleShot(True)
         self._canvas_refresh_timer.setInterval(0)
         self._canvas_refresh_timer.timeout.connect(self._run_canvas_refresh)
-        try:
-            layer_tree_view = self.iface.layerTreeView()
-            if layer_tree_view and hasattr(layer_tree_view, 'layerTreeModel'):
-                self._layer_tree_model = layer_tree_view.layerTreeModel()
-        except Exception:
-            self._layer_tree_model = None
 
         # Persist cursor Z into edited features on Z-enabled layers.
         self._layer_edit_hooks: Dict[str, Dict[str, Any]] = {}
@@ -826,32 +823,21 @@ class QSgdSwmWindow(QMainWindow):
     def configure_canvases(self):
         stereo_options = [
             "1 Anaglyph",
-            "2 Interlaced even",
-            "3 Interlaced odd",
-            "4 Side by side",
-            "5 Beam splitter",
-            "6 Mirror right",
-            "7 Mirror up",
+            "2 Interlaced",
+            "3 Side by side",
+            "4 Beam splitter",
+            "5 Mirror right",
+            "6 Mirror up",
         ]
-        stereo_choice, ok = QInputDialog.getItem(self.iface.mainWindow(), "Stereo mode", "Select stereo mode for SWM-3D plugin:", stereo_options, 3, False)
+        stereo_choice, ok = QInputDialog.getItem(self.iface.mainWindow(), "Stereo mode", "Select stereo mode for SWM-3D plugin:", stereo_options, 2, False)
         if not ok:
             return("Canceled")
         self.stereo_id = int(stereo_choice.split()[0])
 
-        filter_left = QgsSgdSwmCanvas.FILTER_NONE
-        filter_right = QgsSgdSwmCanvas.FILTER_NONE
-        if self.stereo_id == 1:
-            filter_left = QgsSgdSwmCanvas.FILTER_RED
-            filter_right = QgsSgdSwmCanvas.FILTER_CYAN
-        elif self.stereo_id == 2:
-            filter_left = QgsSgdSwmCanvas.FILTER_EVEN
-            filter_right = QgsSgdSwmCanvas.FILTER_ODD
-        elif self.stereo_id == 3:
-            filter_left = QgsSgdSwmCanvas.FILTER_ODD
-            filter_right = QgsSgdSwmCanvas.FILTER_EVEN
-
-        self.canvas_left = QgsSgdSwmCanvas(True, self.qgis_main_canvas, filter_left, self)
-        self.canvas_right = QgsSgdSwmCanvas(False, self.qgis_main_canvas, filter_right, self)
+        # Each canvas is bound to one eye for its whole life: canvas_left always renders
+        # PHOTOLEFT and canvas_right PHOTORIGHT, with their own transform and expression.
+        self.canvas_left = QgsSgdSwmCanvas(True, self.qgis_main_canvas, QgsSgdSwmCanvas.FILTER_NONE, self)
+        self.canvas_right = QgsSgdSwmCanvas(False, self.qgis_main_canvas, QgsSgdSwmCanvas.FILTER_NONE, self)
 
         central_widget = QWidget()
         central_widget.setContentsMargins(0, 0, 0, 0)
@@ -867,7 +853,7 @@ class QSgdSwmWindow(QMainWindow):
         canvas_container.setAutoFillBackground(False)
         outer_layout.addWidget(canvas_container)
 
-        if self.stereo_id <= 3:
+        if self.stereo_id <= 2:
             # Overlayed stereo modes share the same viewport.
             # Prevent white flashes between stacked-canvas frames.
             canvas_container.setStyleSheet("background: transparent;")
@@ -875,26 +861,62 @@ class QSgdSwmWindow(QMainWindow):
             layout.setStackingMode(QStackedLayout.StackingMode.StackAll)
             layout.setCurrentIndex(1)
             self._configure_overlay_canvases()
-        elif self.stereo_id in (4, 6):
-            # Side-by-side mode.
+        elif self.stereo_id in (3, 5):
             canvas_container.setStyleSheet("")
             layout = QHBoxLayout(canvas_container)
-            if self.stereo_id == 6:
-                self._apply_horizontal_mirror(self.canvas_right)
-        elif self.stereo_id in (5, 7):
-            # Top/bottom mode. Mirror-up keeps right-eye horizontal mirror.
+        else:
             canvas_container.setStyleSheet("")
             layout = QVBoxLayout(canvas_container)
-            if self.stereo_id == 7:
-                self._apply_horizontal_mirror(self.canvas_right)
 
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
+        self._canvas_layout = layout
 
-        layout.addWidget(self.canvas_left)
-        layout.addWidget(self.canvas_right)
+        self._apply_stereo_composition()
 
         return None
+
+    def _stereo_slot_filters(self) -> Tuple[int, int]:
+        """Stereo filters for the first and second display slots of the current mode."""
+        if self.stereo_id == 1:
+            return QgsSgdSwmCanvas.FILTER_RED, QgsSgdSwmCanvas.FILTER_CYAN
+        if self.stereo_id == 2:
+            return QgsSgdSwmCanvas.FILTER_EVEN, QgsSgdSwmCanvas.FILTER_ODD
+        return QgsSgdSwmCanvas.FILTER_NONE, QgsSgdSwmCanvas.FILTER_NONE
+
+    def _apply_stereo_composition(self):
+        """
+        Mounts both eye canvases into the stereo window.
+        The canvases never change: invert_left_right only decides which eye takes each
+        display slot, and slots own the stereo filter and the mirror transform.
+        """
+        layout = self._canvas_layout
+        if layout is None or not self.canvas_left or not self.canvas_right:
+            return
+
+        first, second = self.canvas_left, self.canvas_right
+        if self.invert_left_right:
+            first, second = second, first
+
+        filter_first, filter_second = self._stereo_slot_filters()
+        first.set_filter(filter_first)
+        second.set_filter(filter_second)
+
+        if self.stereo_id <= 2:
+            # Stacked modes: the slot is the filter, widget order carries no meaning.
+            if layout.count() == 0:
+                layout.addWidget(self.canvas_left)
+                layout.addWidget(self.canvas_right)
+            return
+
+        # Mirrored layouts mirror the second slot (right in mode 5, bottom in mode 6).
+        self._apply_horizontal_mirror(first, False)
+        self._apply_horizontal_mirror(second, self.stereo_id in (5, 6))
+
+        while layout.count():
+            layout.takeAt(0)
+        layout.addWidget(first)
+        layout.addWidget(second)
 
     def _configure_overlay_canvases(self):
         """Makes both stereo canvases transparent when stacked."""
@@ -909,10 +931,10 @@ class QSgdSwmWindow(QMainWindow):
                 viewport.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
             canvas.setStyleSheet("background: transparent;")
 
-    def _apply_horizontal_mirror(self, canvas):
-        """Applies the horizontal mirror used by mirrored stereo layouts."""
+    def _apply_horizontal_mirror(self, canvas, mirrored: bool):
+        """Applies or clears the horizontal mirror used by mirrored stereo layouts."""
         if canvas:
-            canvas.setTransform(QTransform().scale(-1, 1))
+            canvas.setTransform(QTransform().scale(-1, 1) if mirrored else QTransform())
 
     def _schedule_canvas_refresh(self):
         """Coalesces repeated refresh requests into one repaint per event loop."""
@@ -1178,12 +1200,36 @@ class QSgdSwmWindow(QMainWindow):
         if self.prevent_cursor_from_stereo_display:
             self._keep_cursor_in_main_qgis_window()
 
+    def set_show_main_canvas_limits(self, value: bool):
+        """Toggle whether the main canvas extent rectangle is drawn on stereo canvases."""
+        self.show_main_canvas_limits = bool(value)
+        if self.canvas_left:
+            self.canvas_left.set_show_main_canvas_limits(self.show_main_canvas_limits)
+        if self.canvas_right:
+            self.canvas_right.set_show_main_canvas_limits(self.show_main_canvas_limits)
+        self._commit_configuration_change()
+        self._update_control_toolbar_state()
+
+    def set_invert_left_right(self, value: bool):
+        """Toggle whether the left/right stereo images are swapped."""
+        value = bool(value)
+        if value == self.invert_left_right:
+            return
+        self.invert_left_right = value
+        # Layers and extents are unchanged, so composing and repainting is enough:
+        # no map refresh, and therefore no new WMS request.
+        self._apply_stereo_composition()
+        self._save_ui_option_states()
+        self._update_control_toolbar_state()
+
     def _ui_context_option_state(self) -> Dict[str, Any]:
         return {
             "show_z_text": bool(self._show_z_text_option),
             "z_project_plain": bool(self.z_project_plain),
             "move_zlabel_in_3D": bool(self.move_zlabel_in_3D),
             "prevent_cursor_from_stereo_display": bool(self.prevent_cursor_from_stereo_display),
+            "show_main_canvas_limits": bool(self.show_main_canvas_limits),
+            "invert_left_right": bool(self.invert_left_right),
         }
 
     def _project_parameter_state(self) -> Dict[str, Any]:
@@ -1195,8 +1241,11 @@ class QSgdSwmWindow(QMainWindow):
     def _apply_ui_option_state_to_canvases(self):
         if self.canvas_left:
             self.canvas_left.set_show_z_text_overlay(bool(self._show_z_text_option))
+            self.canvas_left.set_show_main_canvas_limits(bool(self.show_main_canvas_limits))
         if self.canvas_right:
             self.canvas_right.set_show_z_text_overlay(bool(self._show_z_text_option))
+            self.canvas_right.set_show_main_canvas_limits(bool(self.show_main_canvas_limits))
+        self._apply_stereo_composition()
         if self.prevent_cursor_from_stereo_display:
             self._keep_cursor_in_main_qgis_window()
 
@@ -1235,10 +1284,15 @@ class QSgdSwmWindow(QMainWindow):
             self.z_project_plain = True
             self.move_zlabel_in_3D = True
             self.prevent_cursor_from_stereo_display = True
+            self.show_main_canvas_limits = True
+            self.invert_left_right = False
             if self.canvas_left:
                 self.canvas_left.set_show_z_text_overlay(True)
+                self.canvas_left.set_show_main_canvas_limits(True)
             if self.canvas_right:
                 self.canvas_right.set_show_z_text_overlay(True)
+                self.canvas_right.set_show_main_canvas_limits(True)
+            self._apply_stereo_composition()
 
             if self.prevent_cursor_from_stereo_display:
                 self._keep_cursor_in_main_qgis_window()
@@ -1246,6 +1300,8 @@ class QSgdSwmWindow(QMainWindow):
             self._commit_configuration_change()
             self._update_control_toolbar_state()
             self._update_z_label()
+            self._last_layers_sync_signature = None
+            self._schedule_layers_sync()
         except Exception:
             pass
 
@@ -1278,6 +1334,8 @@ class QSgdSwmWindow(QMainWindow):
                     self._apply_loaded_bool("z_project_plain", parsed_options.get("z_project_plain"), default=True)
                     self._apply_loaded_bool("move_zlabel_in_3D", parsed_options.get("move_zlabel_in_3D"), default=True)
                     self._apply_loaded_bool("prevent_cursor_from_stereo_display", parsed_options.get("prevent_cursor_from_stereo_display"), default=True)
+                    self._apply_loaded_bool("show_main_canvas_limits", parsed_options.get("show_main_canvas_limits"), default=True)
+                    self._apply_loaded_bool("invert_left_right", parsed_options.get("invert_left_right"), default=False)
 
             params_data = ""
             project = QgsProject.instance()
@@ -1440,7 +1498,6 @@ class QSgdSwmWindow(QMainWindow):
         photogrammetric transform; falls back to a plain CRS reprojection otherwise.
         Returns True when the extent was modified.
         """
-        target_canvas.reset_extent_convergence()
         applied = target_canvas.apply_main_canvas_matching_extent()
         if applied is not None:
             target_canvas.schedule_limits_update()
@@ -1466,9 +1523,6 @@ class QSgdSwmWindow(QMainWindow):
         canvases = [c for c in (self.canvas_left, self.canvas_right) if c]
         if not canvases:
             return False
-
-        for canvas in canvases:
-            canvas.reset_extent_convergence()
 
         raw_extents = {canvas: canvas.main_canvas_matching_extent() for canvas in canvases}
         if any(extent is None for extent in raw_extents.values()):

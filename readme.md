@@ -1,4 +1,4 @@
-﻿# SIGRID_SWM_3D - QGIS Plugin - Version 0.7.4
+﻿# SIGRID_SWM_3D - QGIS Plugin - Version 0.7.5
 
 ![Version](https://img.shields.io/badge/version-6.1-blue)
 ![QGIS](https://img.shields.io/badge/QGIS-4.x-green)
@@ -73,6 +73,13 @@ Expected behavior:
 - Modified oblique flight logic. Angle oblique passes with a prior WMS request using the default style.
 
 ## 5. Changes
+
+### Version 0.7.5
+
+- Added option to invert stereo images.
+- Only one option for interlaced video (even field). If it is odd, the stereo must be inverted.
+- Visibility option for main canvas boundaries in stereo canvas.
+- Code cleanup, improvement, and general organization.
 
 ### Version 0.7.4
 

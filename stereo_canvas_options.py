@@ -399,20 +399,6 @@ class SwmLayerHighlightDelegate(QStyledItemDelegate):
             pass
         return names
 
-    def _get_project_layer_names(self) -> set[str]:
-        names: set[str] = set()
-        try:
-            project = QgsProject.instance()
-            if project:
-                for layer in project.mapLayers().values():
-                    if layer:
-                        layer_name = str(layer.name()).strip()
-                        if layer_name:
-                            names.add(layer_name)
-        except Exception:
-            pass
-        return names
-
 
 class StereoCanvasOptions:
     """Keeps stereo-visibility overrides and injects context-menu action."""
@@ -845,6 +831,17 @@ class StereoCanvasOptions:
         return None
 
 
+class _PersistentCheckableMenu(QMenu):
+    """A QMenu that stays open when a checkable action is clicked/toggled."""
+
+    def mouseReleaseEvent(self, event):
+        action = self.activeAction()
+        if action is not None and action.isCheckable() and action.isEnabled():
+            action.trigger()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class StereoCanvasToolbar:
     """Compact control strip hosted in the main QGIS window."""
 
@@ -867,6 +864,8 @@ class StereoCanvasToolbar:
         self._action_z_project_plain = None
         self._action_move_zlabel_in_3D = None
         self._action_prevent_cursor_from_stereo_display = None
+        self._action_show_main_canvas_limits = None
+        self._action_invert_left_right = None
         self._action_restore_defaults = None
         self._build()
 
@@ -940,91 +939,10 @@ class StereoCanvasToolbar:
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         content_layout.addWidget(spacer)
 
-        params_menu = QMenu(content_widget)
-
-        activation_param_widget = QWidget(content_widget)
-        activation_param_layout = QHBoxLayout(activation_param_widget)
-        activation_param_layout.setContentsMargins(8, 4, 8, 4)
-        activation_param_layout.setSpacing(8)
-        activation_lbl = QLabel("Stereo active scale")
-        activation_lbl.setMinimumWidth(160)
-        activation_param_layout.addWidget(activation_lbl)
-        activation_edit = QLineEdit()
-        activation_edit.setValidator(QDoubleValidator(1.0, 1000000000.0, 0, activation_edit))
-        activation_edit.setFixedWidth(120)
-        activation_edit.editingFinished.connect(
-            lambda edit=activation_edit: self._on_activation_scale_changed(edit)
-        )
-        activation_param_layout.addWidget(activation_edit)
-        activation_param_action = QWidgetAction(params_menu)
-        activation_param_action.setDefaultWidget(activation_param_widget)
-        params_menu.addAction(activation_param_action)
-
-        rotation_param_widget = QWidget(content_widget)
-        rotation_param_layout = QHBoxLayout(rotation_param_widget)
-        rotation_param_layout.setContentsMargins(8, 4, 8, 4)
-        rotation_param_layout.setSpacing(8)
-        rotation_lbl = QLabel("Rotate canvas level (deg)")
-        rotation_lbl.setMinimumWidth(160)
-        rotation_param_layout.addWidget(rotation_lbl)
-        rotation_edit = QLineEdit()
-        rotation_edit.setValidator(QDoubleValidator(0.0, 180.0, 0, rotation_edit))
-        rotation_edit.setFixedWidth(100)
-        rotation_edit.editingFinished.connect(
-            lambda edit=rotation_edit: self._on_rotation_threshold_changed(edit)
-        )
-        rotation_param_layout.addWidget(rotation_edit)
-        rotation_param_action = QWidgetAction(params_menu)
-        rotation_param_action.setDefaultWidget(rotation_param_widget)
-        params_menu.addAction(rotation_param_action)
-
-        params_menu.addSeparator()
-        action_restore_defaults_params = QAction("Restore parameter defaults", params_menu)
-        action_restore_defaults_params.triggered.connect(self._on_restore_default_params)
-        params_menu.addAction(action_restore_defaults_params)
-
-        params_button = QToolButton(content_widget)
-        params_button.setText("Configuration parameters")
-        params_button.setMenu(params_menu)
-        params_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        params_button.setToolTip("Configurable parameters")
+        params_button = self._build_params_menu(content_widget)
         content_layout.addWidget(params_button)
 
-        options_menu = QMenu(content_widget)
-        action_show_z_text = QAction("Show Z label", options_menu)
-        action_show_z_text.setCheckable(True)
-        action_show_z_text.setChecked(True)
-        action_show_z_text.toggled.connect(self._on_show_z_text_toggled)
-        options_menu.addAction(action_show_z_text)
-
-        action_z_project_plain = QAction("Z cursor to projection plane", options_menu)
-        action_z_project_plain.setCheckable(True)
-        action_z_project_plain.setChecked(True)
-        action_z_project_plain.toggled.connect(self._on_z_project_plain_toggled)
-        options_menu.addAction(action_z_project_plain)
-
-        action_move_zlabel_in_3D = QAction("Move Z label in 3D", options_menu)
-        action_move_zlabel_in_3D.setCheckable(True)
-        action_move_zlabel_in_3D.setChecked(True)
-        action_move_zlabel_in_3D.toggled.connect(self._on_move_zlabel_in_3D_toggled)
-        options_menu.addAction(action_move_zlabel_in_3D)
-
-        action_prevent_cursor_from_stereo_display = QAction("Prevent cursor from stereo display", options_menu)
-        action_prevent_cursor_from_stereo_display.setCheckable(True)
-        action_prevent_cursor_from_stereo_display.setChecked(True)
-        action_prevent_cursor_from_stereo_display.toggled.connect(self._on_prevent_cursor_from_stereo_display_toggled)
-        options_menu.addAction(action_prevent_cursor_from_stereo_display)
-
-        options_menu.addSeparator()
-        action_restore_defaults = QAction("Restore default options", options_menu)
-        action_restore_defaults.triggered.connect(self._on_restore_default_options)
-        options_menu.addAction(action_restore_defaults)
-
-        options_button = QToolButton(content_widget)
-        options_button.setText("Configuration options")
-        options_button.setMenu(options_menu)
-        options_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        options_button.setToolTip("Display options")
+        options_button = self._build_options_menu(content_widget)
         content_layout.addWidget(options_button)
         self._add_separator(content_layout, content_widget)
 
@@ -1038,19 +956,102 @@ class StereoCanvasToolbar:
         content_layout.addWidget(close_button)
 
         self._icon_label = icon_label
-        self._activation_scale_spin = activation_edit
-        self._rotation_threshold_spin = rotation_edit
         self._current_rotation_label = current_rotation_label
         self._z_status_label = z_status_label
         self._params_button = params_button
         self._options_button = options_button
-        self._action_show_z_text = action_show_z_text
-        self._action_z_project_plain = action_z_project_plain
-        self._action_move_zlabel_in_3D = action_move_zlabel_in_3D
-        self._action_prevent_cursor_from_stereo_display = action_prevent_cursor_from_stereo_display
-        self._action_restore_defaults = action_restore_defaults
 
         return content_widget
+
+    def _build_params_menu(self, content_widget) -> QToolButton:
+        """Builds the "Configuration parameters" button and its editable-parameter menu."""
+        params_menu = QMenu(content_widget)
+
+        def add_param_row(label_text, validator_range, width, handler):
+            row_widget = QWidget(content_widget)
+            row_layout = QHBoxLayout(row_widget)
+            row_layout.setContentsMargins(8, 4, 8, 4)
+            row_layout.setSpacing(8)
+            label = QLabel(label_text)
+            label.setMinimumWidth(160)
+            row_layout.addWidget(label)
+            edit = QLineEdit()
+            edit.setValidator(QDoubleValidator(validator_range[0], validator_range[1], 0, edit))
+            edit.setFixedWidth(width)
+            edit.editingFinished.connect(lambda e=edit: handler(e))
+            row_layout.addWidget(edit)
+            row_action = QWidgetAction(params_menu)
+            row_action.setDefaultWidget(row_widget)
+            params_menu.addAction(row_action)
+            return edit
+
+        self._activation_scale_spin = add_param_row(
+            "Stereo active scale",
+            (1.0, 1000000000.0),
+            120,
+            self._on_activation_scale_changed,
+        )
+        self._rotation_threshold_spin = add_param_row(
+            "Rotate canvas level (deg)",
+            (0.0, 180.0),
+            100,
+            self._on_rotation_threshold_changed,
+        )
+
+        params_menu.addSeparator()
+        action_restore_defaults_params = QAction("Restore parameter defaults", params_menu)
+        action_restore_defaults_params.triggered.connect(self._on_restore_default_params)
+        params_menu.addAction(action_restore_defaults_params)
+
+        params_button = QToolButton(content_widget)
+        params_button.setText("Configuration parameters")
+        params_button.setMenu(params_menu)
+        params_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        params_button.setToolTip("Configurable parameters")
+        return params_button
+
+    def _build_options_menu(self, content_widget) -> QToolButton:
+        """Builds the "Configuration options" button, its persistent checkable menu and toggle actions."""
+        options_menu = _PersistentCheckableMenu(content_widget)
+
+        def add_toggle_option(text, handler):
+            action = QAction(text, options_menu)
+            action.setCheckable(True)
+            action.setChecked(True)
+            action.toggled.connect(handler)
+            options_menu.addAction(action)
+            return action
+
+        self._action_show_z_text = add_toggle_option("Show Z label", self._on_show_z_text_toggled)
+        self._action_z_project_plain = add_toggle_option(
+            "Z cursor to projection plane", self._on_z_project_plain_toggled
+        )
+        self._action_move_zlabel_in_3D = add_toggle_option(
+            "Move Z label in 3D", self._on_move_zlabel_in_3D_toggled
+        )
+        self._action_prevent_cursor_from_stereo_display = add_toggle_option(
+            "Prevent cursor from stereo display", self._on_prevent_cursor_from_stereo_display_toggled
+        )
+        self._action_show_main_canvas_limits = add_toggle_option(
+            "Show main canvas limits", self._on_show_main_canvas_limits_toggled
+        )
+        self._action_invert_left_right = add_toggle_option(
+            "Invert left/right stereo images", self._on_invert_left_right_toggled
+        )
+
+        options_menu.addSeparator()
+        self._action_restore_defaults = QAction("Restore default options", options_menu)
+        self._action_restore_defaults.triggered.connect(self._on_restore_default_options)
+        options_menu.addAction(self._action_restore_defaults)
+        # Reapply the active map tool's cursor once the menu closes (see _PersistentCheckableMenu).
+        options_menu.aboutToHide.connect(self._restore_main_canvas_tool_cursor)
+
+        options_button = QToolButton(content_widget)
+        options_button.setText("Configuration options")
+        options_button.setMenu(options_menu)
+        options_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        options_button.setToolTip("Display options")
+        return options_button
 
     @staticmethod
     def _settings_key_pos_x() -> str:
@@ -1124,6 +1125,8 @@ class StereoCanvasToolbar:
             self._action_z_project_plain = None
             self._action_move_zlabel_in_3D = None
             self._action_prevent_cursor_from_stereo_display = None
+            self._action_show_main_canvas_limits = None
+            self._action_invert_left_right = None
             self._action_restore_defaults = None
             return
 
@@ -1155,6 +1158,8 @@ class StereoCanvasToolbar:
         self._action_z_project_plain = None
         self._action_move_zlabel_in_3D = None
         self._action_prevent_cursor_from_stereo_display = None
+        self._action_show_main_canvas_limits = None
+        self._action_invert_left_right = None
         self._action_restore_defaults = None
 
     @staticmethod
@@ -1179,6 +1184,7 @@ class StereoCanvasToolbar:
                 f"Current rot: {float(self.window._flight_rotation_last_applied_deg):.1f}°"
             )
 
+        # --- Configuration options menu checkboxes ---
         if self._action_show_z_text is not None:
             blocker = QSignalBlocker(self._action_show_z_text)
             self._action_show_z_text.setChecked(bool(self.window.canvas_left and getattr(self.window.canvas_left, 'show_z_text_overlay', True)))
@@ -1197,6 +1203,16 @@ class StereoCanvasToolbar:
         if self._action_prevent_cursor_from_stereo_display is not None:
             blocker = QSignalBlocker(self._action_prevent_cursor_from_stereo_display)
             self._action_prevent_cursor_from_stereo_display.setChecked(bool(self.window.prevent_cursor_from_stereo_display))
+            del blocker
+
+        if self._action_show_main_canvas_limits is not None:
+            blocker = QSignalBlocker(self._action_show_main_canvas_limits)
+            self._action_show_main_canvas_limits.setChecked(bool(self.window.show_main_canvas_limits))
+            del blocker
+
+        if self._action_invert_left_right is not None:
+            blocker = QSignalBlocker(self._action_invert_left_right)
+            self._action_invert_left_right.setChecked(bool(self.window.invert_left_right))
             del blocker
 
         self.set_z_status(float(self.window._z_proj_plane), float(self.window._z_cursor))
@@ -1230,6 +1246,19 @@ class StereoCanvasToolbar:
         if spin is not None and hasattr(spin, 'clearFocus'):
             spin.clearFocus()
 
+    def _on_restore_default_params(self):
+        if self.window:
+            self.window.reset_parameter_defaults()
+
+    # --- Configuration options menu ---
+
+    def _restore_main_canvas_tool_cursor(self):
+        """Reapply the active map tool's cursor after the options menu closes."""
+        canvas = self.window.iface.mapCanvas() if self.window and self.window.iface else None
+        tool = canvas.mapTool() if canvas else None
+        if canvas and tool:
+            tool.activate()
+
     def _on_show_z_text_toggled(self, checked: bool):
         if self.window:
             self.window.set_show_z_text(checked)
@@ -1246,13 +1275,17 @@ class StereoCanvasToolbar:
         if self.window:
             self.window.set_prevent_cursor_from_stereo_display(checked)
 
+    def _on_show_main_canvas_limits_toggled(self, checked: bool):
+        if self.window:
+            self.window.set_show_main_canvas_limits(checked)
+
+    def _on_invert_left_right_toggled(self, checked: bool):
+        if self.window:
+            self.window.set_invert_left_right(checked)
+
     def _on_restore_default_options(self):
         if self.window:
             self.window.reset_ui_option_states()
-
-    def _on_restore_default_params(self):
-        if self.window:
-            self.window.reset_parameter_defaults()
 
     def _close_plugin(self):
         if self.window:

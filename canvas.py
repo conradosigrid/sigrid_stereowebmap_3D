@@ -1,4 +1,3 @@
-import os
 """
 canvas.py
 
@@ -40,9 +39,9 @@ from qgis.core import QgsSymbol, QgsSingleSymbolRenderer, QgsGeometryGeneratorSy
 from qgis.core import QgsCoordinateTransform, QgsCoordinateReferenceSystem, QgsProject
 from qgis.PyQt.QtGui import QColor, QWheelEvent, QImage, QPainter, QPixmap, QPen, QTransform
 from qgis.PyQt.QtCore import Qt, QTimer
-from typing import Optional, Any, Dict, List, Tuple, cast
+from typing import Optional, Any, Dict, List, Tuple
+import os
 import hashlib
-
 import re
 import math
 import numpy as np
@@ -62,20 +61,6 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
     FILTER_EVEN = 3
     FILTER_ODD = 4
 
-    def _debug_save_channels(self, arr, prefix):
-        """Guarda canales de un array de imagen como PNG en disco para depuración."""
-        try:
-            from PIL import Image
-            outdir = os.path.join(os.path.expanduser("~"), "swm_debug")
-            os.makedirs(outdir, exist_ok=True)
-            labels = ['R', 'G', 'B', 'A'] if arr.shape[2] >= 4 else ['R', 'G', 'B']
-            for i, ch in enumerate(labels):
-                img = Image.fromarray(arr[:, :, i])
-                img.save(os.path.join(outdir, f"{prefix}_ch{ch}.png"))
-        except Exception as e:
-            from qgis.core import QgsMessageLog
-            QgsMessageLog.logMessage(f"[STEREO] Error saving debug channels: {e}", "StereoWebMap")
-
     def __init__(self, is_left: bool, qgis_main_canvas, filter: int = FILTER_NONE, parent: Optional[Any] = None):
         super(QgsSgdSwmCanvas, self).__init__(parent)
  
@@ -84,7 +69,7 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         self.is_left = is_left
         self.filter = filter
 
-        # Transformation world to projection plane
+        # Transformation world to projection plane for this canvas eye
         self.trf_wld2prp = None
 
         # Cursor marker (must be created before item synchronization)
@@ -103,7 +88,6 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
 
         # Map canvas items synchronization (after creating cursor_marker)
         self.synced_items: Dict[QgsMapCanvasItem, QgsMapCanvasItem] = {}  # main_item -> synced_item
-        self.geometry_cache: Dict[QgsMapCanvasItem, str] = {}  # rubber_band -> geometry_wkt to avoid duplicates
         self.sync_in_progress = False  # Prevent concurrent synchronizations
         # Per-rubber-band fixed-vertex Z values for stereo visualization.
         # The dynamic last vertex (if any) uses current cursor Z.
@@ -126,7 +110,7 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         self._z_layer_cache: Dict[str, QgsVectorLayer] = {}
         self.limits = None
         self._pending_limits_update = False
-        self._limits_extent_passes = 0
+        self.show_main_canvas_limits = True  # Whether the main canvas extent rectangle is drawn
         self.z_text = ""  # Z cursor text
         self.show_z_text_overlay = True  # Whether the Z label overlay is drawn
         self._z_text_world_anchor_xy: Optional[QgsPointXY] = None
@@ -153,8 +137,9 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         # the viewport with unfiltered content.  Re-running our paintEvent after
         # every completed render ensures the filter (interlaced / anaglyph) is
         # always applied.
-        if self.filter != self.FILTER_NONE:
-            self.mapCanvasRefreshed.connect(self._schedule_base_capture)
+        # The slot filter is assigned after construction, so this stays connected
+        # permanently and _schedule_base_capture decides whether to capture.
+        self.mapCanvasRefreshed.connect(self._schedule_base_capture)
 
         # Deferred Z update: apply geometry expressions after the WMS layer has
         # finished rendering (cache populated), to avoid a second WMS GetMap request.
@@ -188,6 +173,8 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
 
     def _schedule_base_capture(self):
         """Schedule raw viewport capture after Qt finishes repainting."""
+        if self.filter == self.FILTER_NONE:
+            return
         QTimer.singleShot(0, self._capture_base_buffer)
 
     def _capture_base_buffer(self):
@@ -214,7 +201,9 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
                 if pix and not pix.isNull():
                     grabbed = pix.toImage().convertToFormat(QImage.Format.Format_ARGB32)
                     if self._image_has_visible_pixels(grabbed):
-                        base = grabbed
+                        # grab() returns the viewport, which excludes the frame. Both eyes
+                        # must yield equally sized buffers or composition is discarded.
+                        base = grabbed.copy(0, 0, self.width(), self.height())
 
             if not base.isNull() and base.width() > 0 and base.height() > 0:
                 self._last_base_buffer = base
@@ -222,13 +211,8 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
                 # Repaint after capture so filters/composition use a stable source frame.
                 # In stacked stereo modes the top compositor must repaint when either eye
                 # receives a fresh buffer; otherwise it can stay stuck showing only one eye.
-                if self._is_overlay_mode() and self.parent:
-                    compositor = None
-                    if hasattr(self.parent, 'canvas_right') and self.parent.canvas_right is not None:
-                        compositor = self.parent.canvas_right
-                    elif hasattr(self.parent, 'canvas_left') and self.parent.canvas_left is not None:
-                        compositor = self.parent.canvas_left
-
+                if self._is_overlay_mode():
+                    compositor = self._overlay_compositor()
                     if compositor is not None and compositor is not self:
                         compositor.update()
                 self.update()
@@ -501,10 +485,6 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
                     # Remove from canvas safely
                     self._safe_remove_item(synced_item)
                     del self.synced_items[main_item]
-                    
-                    # Clear geometry cache for removed rubber bands
-                    if main_item in self.geometry_cache:
-                        del self.geometry_cache[main_item]
 
                     if main_item in self.rubber_band_fixed_z:
                         del self.rubber_band_fixed_z[main_item]
@@ -1199,19 +1179,6 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
             if not self._is_stereo_projection_active() or not self.trf_wld2prp or not geom or geom.isEmpty():
                 return geom
 
-            # Geometry cache: include dynamic Z state because rubber-band geometry is often 2D.
-            tracked_fixed = self.rubber_band_fixed_z.get(source_rubber_band, [])
-            cursor_z = float(getattr(self.parent, 'z_cursor', 0.0)) if self.parent else 0.0
-            current_wkt = geom.asWkt()
-            z_signature = ",".join(f"{z:.6f}" for z in tracked_fixed)
-            cache_key = f"{current_wkt}|{cursor_z:.6f}|{z_signature}"
-            if source_rubber_band in self.geometry_cache:
-                if self.geometry_cache[source_rubber_band] == cache_key:
-                    # Important: never return raw input geometry on cache hit.
-                    # During digitizing refreshes this would bypass 3D projection and flatten to plane.
-                    pass
-            self.geometry_cache[source_rubber_band] = cache_key
-
             # Transformation parameters with module-level internal cache
             x0, y0, z0, df, r = read_perspective(self.trf_wld2prp.txt_perspective)
             a, b, c = read_projective(self.trf_wld2prp.txt_projective)
@@ -1449,7 +1416,6 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
                 pass  # Ignore cleanup errors
         
         self.synced_items.clear()
-        self.geometry_cache.clear()
         self.rubber_band_fixed_z.clear()
         self.rubber_band_fixed_xy.clear()
         self.rubber_band_projected_fixed_xy.clear()
@@ -1523,19 +1489,20 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         self._in_paint_event = True
         try:
             if self._is_overlay_mode():
-                rendered = self._current_stable_source_buffer()
-                if self._is_overlay_compositor():
-                    composed = self._compose_overlay_image()
-                    if composed is None:
-                        # Keep previous valid composition to avoid transient blanks/transparent rows.
-                        composed = self._last_composed_overlay_buffer.copy() if self._last_composed_overlay_buffer is not None else rendered.copy()
-                    else:
-                        self._last_composed_overlay_buffer = composed.copy()
-
-                    self._paint_image_to_viewport(composed, replace=True)
-                else:
-                    # Non-compositor eye only acts as a source buffer in overlay mode.
+                # Non-compositor eye only acts as a source buffer in overlay mode.
+                if not self._is_overlay_compositor():
                     return
+                composed = self._compose_overlay_image()
+                if composed is None:
+                    # Keep previous valid composition to avoid transient blanks/transparent rows.
+                    composed = (
+                        self._last_composed_overlay_buffer.copy()
+                        if self._last_composed_overlay_buffer is not None
+                        else self._current_stable_source_buffer().copy()
+                    )
+                else:
+                    self._last_composed_overlay_buffer = composed.copy()
+                self._paint_image_to_viewport(composed, replace=True)
             elif self.filter == self.FILTER_NONE:
                 super().paintEvent(e)
 
@@ -1595,17 +1562,21 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         return buffer
 
     def _is_overlay_mode(self) -> bool:
-        return bool(self.parent and self.parent.stereo_id <= 3)
+        return bool(self.parent and self.parent.stereo_id <= 2)
 
     def _is_overlay_compositor(self) -> bool:
         """Only one stacked canvas should compose/draw the final overlay frame."""
+        return self is self._overlay_compositor()
+
+    def _overlay_compositor(self):
+        """Returns the canvas responsible for composing stacked stereo frames."""
         if not self.parent:
-            return True
+            return self
         right = getattr(self.parent, 'canvas_right', None)
         if right is not None:
-            return self is right
+            return right
         left = getattr(self.parent, 'canvas_left', None)
-        return self is left
+        return left
 
     def _compose_overlay_image(self) -> Optional[QImage]:
         if not self.parent:
@@ -1642,27 +1613,34 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
             right_arr = np.frombuffer(right_ptr, np.uint8).reshape(right_filtered.height(), right_filtered.width(), 4)
 
             if self.parent.stereo_id == 1:
-                left_rgba = left_image.convertToFormat(QImage.Format.Format_RGBA8888)
-                right_rgba = right_image.convertToFormat(QImage.Format.Format_RGBA8888)
+                # Channel assignment follows the anaglyph filters, so inverting the
+                # composition swaps the eyes without touching the canvases themselves.
+                red_canvas = left_canvas if left_canvas.filter == self.FILTER_RED else right_canvas
+                cyan_canvas = right_canvas if red_canvas is left_canvas else left_canvas
+                red_source = left_image if red_canvas is left_canvas else right_image
+                cyan_source = left_image if cyan_canvas is left_canvas else right_image
 
-                left_rgba_ptr = left_rgba.bits()
-                left_rgba_ptr.setsize(left_rgba.sizeInBytes())
-                left_rgba_arr = np.frombuffer(left_rgba_ptr, np.uint8).reshape(left_rgba.height(), left_rgba.width(), 4)
+                red_rgba = red_source.convertToFormat(QImage.Format.Format_RGBA8888)
+                cyan_rgba = cyan_source.convertToFormat(QImage.Format.Format_RGBA8888)
 
-                right_rgba_ptr = right_rgba.bits()
-                right_rgba_ptr.setsize(right_rgba.sizeInBytes())
-                right_rgba_arr = np.frombuffer(right_rgba_ptr, np.uint8).reshape(right_rgba.height(), right_rgba.width(), 4)
+                red_rgba_ptr = red_rgba.bits()
+                red_rgba_ptr.setsize(red_rgba.sizeInBytes())
+                red_rgba_arr = np.frombuffer(red_rgba_ptr, np.uint8).reshape(red_rgba.height(), red_rgba.width(), 4)
 
-                composed = np.empty_like(left_rgba_arr)
-                composed[:, :, 0] = left_rgba_arr[:, :, 0]
-                composed[:, :, 1] = right_rgba_arr[:, :, 1]
-                composed[:, :, 2] = right_rgba_arr[:, :, 2]
+                cyan_rgba_ptr = cyan_rgba.bits()
+                cyan_rgba_ptr.setsize(cyan_rgba.sizeInBytes())
+                cyan_rgba_arr = np.frombuffer(cyan_rgba_ptr, np.uint8).reshape(cyan_rgba.height(), cyan_rgba.width(), 4)
+
+                composed = np.empty_like(red_rgba_arr)
+                composed[:, :, 0] = red_rgba_arr[:, :, 0]
+                composed[:, :, 1] = cyan_rgba_arr[:, :, 1]
+                composed[:, :, 2] = cyan_rgba_arr[:, :, 2]
                 composed[:, :, 3] = 255
 
                 result = QImage(
                     composed.data,
-                    left_rgba.width(),
-                    left_rgba.height(),
+                    red_rgba.width(),
+                    red_rgba.height(),
                     composed.strides[0],
                     QImage.Format.Format_RGBA8888,
                 )
@@ -1769,6 +1747,24 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         """Show or hide the Z label overlay."""
         self.show_z_text_overlay = bool(visible)
         self.update()
+
+    def set_filter(self, filter_id: int):
+        """Sets the stereo filter. It belongs to the display slot, not to the canvas eye."""
+        if filter_id == self.filter:
+            return
+        self.filter = filter_id
+        self.setCanvasColor(QColor(Qt.GlobalColor.white) if filter_id != self.FILTER_NONE else QColor(0, 0, 0, 0))
+        self._last_composed_overlay_buffer = None
+        self.update()
+
+    def set_show_main_canvas_limits(self, visible: bool):
+        """Show or hide the main canvas extent rectangle drawn on this stereo canvas."""
+        self.show_main_canvas_limits = bool(visible)
+        if self.limits:
+            if self.show_main_canvas_limits:
+                self.limits.show()
+            else:
+                self.limits.hide()
 
     def _draw_cursor_with_painter(self, painter: QPainter):
         """Draws the stereo cursor marker into an off-screen buffer."""
@@ -1886,19 +1882,11 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         # Convert back to QImage
         result = QImage(arr.data, rgba.width(), rgba.height(), rgba.bytesPerLine(), QImage.Format.Format_RGBA8888)
         return result.copy()  # Important: .copy() to avoid memory issues 
-    
-    def refresh(self):
-        """Override to intercept all refresh calls for duplicate-request deduplication."""
-        super().refresh()
 
     def schedule_limits_update(self):
         """Defers the limits rubber band until the canvas rotation is known and applied."""
         self._pending_limits_update = True
         QTimer.singleShot(0, self._flush_pending_limits_update)
-
-    def reset_extent_convergence(self):
-        """Re-enables extent corrections driven by newly received WMS transforms."""
-        self._limits_extent_passes = 0
 
     def _flush_pending_limits_update(self):
         """Draws the deferred limits once no rotation probe/apply pass is in flight."""
@@ -2053,6 +2041,11 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         """Draws a rectangle corresponding to the main canvas extent in this canvas."""
 
         if self.parent and not self.parent.isVisible():
+            return
+
+        if not self.show_main_canvas_limits:
+            if self.limits:
+                self.limits.hide()
             return
 
         limits_polygon = self._main_canvas_limits_polygon()
@@ -2397,41 +2390,23 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
 
     def update_data_from_wms_header(self, reply):
         """
-        Update photogrammetric transformation parameters from a SWM WMS reply
-        and store them as layer custom properties so they can be consumed
-        by Geometry Generator expressions.
-        This function is critical because it prepares the Geometry Generator
-        in Z-enabled layers to apply the photogrammetric transformation.
-        IMPORTANT: if sync_layers is called without passing through here,
-        Geometry Generator keeps an empty transformation and nothing is rendered
-        in the secondary stereo canvas.
+        Update photogrammetric transformation parameters from a SWM WMS reply.
         """
-        # TODO: Get rotation from the reply headers
-        # Init transformation
-        self.trf_wld2prp = TrfWldToPrjPln()
+        trf = TrfWldToPrjPln()
             
         # Get transform perspective point Z to photo from the reply headers
         txt_trf_wrl2pht = reply.rawHeader(b'SIGRID_PhtTransWorld3DToPhoto').data().decode('utf-8')
-        self.trf_wld2prp.read_perspective(txt_trf_wrl2pht)
+        trf.read_perspective(txt_trf_wrl2pht)
 
         # Get transform photo to projection plane from the reply headers
         txt_trf_pht2prp = reply.rawHeader(b'SIGRID_PhtTransPhotoToCanvas').data().decode('utf-8')
-        self.trf_wld2prp.read_projective(txt_trf_pht2prp)
+        trf.read_projective(txt_trf_pht2prp)
+        
+        self.trf_wld2prp = trf
         self._update_z_text_world_anchor()
 
-        # Update Geometry Generator for Z layers known by this canvas copy.
-        # Using self.layers_z avoids relying on provider-side wkb reporting of the copy.
-        expressions_updated = False
-
-        for layer in self.layers_z:
-            layer.setCustomProperty("swm_trf_wrl2pht", txt_trf_wrl2pht)
-            layer.setCustomProperty("swm_trf_pht2prp", txt_trf_pht2prp)
-
-        # GeometryGenerator must be updated now that transformation is available.
-        # We defer triggerRepaint() to _on_own_canvas_refreshed (fired by mapCanvasRefreshed)
-        # so that the WMS layer image is already in the render cache by then.
-        # Calling triggerRepaint() immediately here would cause the canvas to re-render
-        # ALL layers (including WMS) BEFORE the cache is populated, issuing a second
-        # WMS GetMap request for every zoom/pan — which is exactly what we must prevent.
+        # Update Geometry Generator for Z layers
+        self._apply_current_transform_to_z_layers()
+        
         self._pending_z_update = True
         self.schedule_limits_update()

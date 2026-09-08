@@ -62,7 +62,9 @@ Use **ALT + mouse wheel** in the main window to adjust the **cursor Z** value, w
 1. Install the plugin from ZIP in QGIS.
 2. Load the required layers into the main window. One of them must be a **StereowebMap® photogrammetric flight WMS** service. Example: [https://fenix3d-des.tragsatec.es:8083/](https://fenix3d-des.tragsatec.es:8083/).
 3. Launch the plugin and open the stereo window on a second monitor. If you have more than two monitors, it will ask you which one to open the photogrammetry window on. If you only have two, it will open it directly on the monitor where QGIS is not open.
-4. Select stereo mode: Anaglyph, Interlaced, side by side, Mirror right, Mirror up.
+4. Select stereo mode: Anaglyph, Interlaced, Side by side, PluraView, Mirror right, Mirror up.
+
+   **PluraView**: software stereo composition for beam-splitter displays such as the 3D PluraView, without OpenGL quad-buffer. If the two panels are exposed as two independent screens, the plugin asks for the upper and lower panel and opens a frameless window spanning both, sending one full-resolution eye image to each panel. If the display is driven as a single spanned screen, the window is split into top and bottom halves instead.
 5. Navigate in the main QGIS canvas (pan, zoom, tools).
 6. Adjust cursor depth with **ALT + mouse wheel**.
 
@@ -73,6 +75,10 @@ Expected behavior:
 - Modified oblique flight logic. Angle oblique passes with a prior WMS request using the default style.
 
 ## 5. Changes
+
+### Version 0.7.6
+
+- Replaced the *Beam splitter* stereo mode with a dedicated **PluraView** mode that composes the stereo pair by software (no quad-buffer), one eye per PluraView panel.
 
 ### Version 0.7.5
 

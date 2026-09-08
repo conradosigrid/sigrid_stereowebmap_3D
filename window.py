@@ -38,6 +38,7 @@ from typing import Dict, Any, Set, Tuple, Optional, List, cast
 # SWM libraries
 from .canvas import QgsSgdSwmCanvas
 from .stereo_canvas_options import StereoCanvasOptions, StereoCanvasToolbar
+from .pluraview import PluraViewLayout, PLURAVIEW_STEREO_ID, PLURAVIEW_MODE_LABEL, NOT_DUAL_SCREEN
 from .utils import is_z_layer, is_sgd_swm_layer
 
 
@@ -56,9 +57,11 @@ class QSgdSwmWindow(QMainWindow):
         self.network_manager = None
         self.stereo_id = 0
         self.swm_screen_geometry = None
+        self._pluraview = PluraViewLayout(self)
         self.canvas_left = None
         self.canvas_right = None
         self._canvas_layout = None
+        self._canvas_container = None
         self.init_error = None
         self.iface = iface
         # Cached fixed CRS of SWM service (from capabilities/layer metadata)
@@ -95,6 +98,12 @@ class QSgdSwmWindow(QMainWindow):
         self._main_canvas_rotation_at_start = 0.0
         if self.qgis_main_canvas and hasattr(self.qgis_main_canvas, 'rotation'):
             self._main_canvas_rotation_at_start = float(self.qgis_main_canvas.rotation())
+
+        # Stereo mode must be known before the screen layout is resolved:
+        # PluraView spans the two panels of the beam-splitter display.
+        self.init_error = self._select_stereo_mode()
+        if self.init_error:
+            return
 
         # Set the screen for the Swm Window
         self.init_error = self.set_screen()
@@ -820,20 +829,22 @@ class QSgdSwmWindow(QMainWindow):
             self._last_layers_sync_signature = None
             self._schedule_layers_sync()
 
-    def configure_canvases(self):
+    def _select_stereo_mode(self):
         stereo_options = [
             "1 Anaglyph",
             "2 Interlaced",
             "3 Side by side",
-            "4 Beam splitter",
+            PLURAVIEW_MODE_LABEL,
             "5 Mirror right",
             "6 Mirror up",
         ]
         stereo_choice, ok = QInputDialog.getItem(self.iface.mainWindow(), "Stereo mode", "Select stereo mode for SWM-3D plugin:", stereo_options, 2, False)
         if not ok:
-            return("Canceled")
+            return "Canceled"
         self.stereo_id = int(stereo_choice.split()[0])
+        return None
 
+    def configure_canvases(self):
         # Each canvas is bound to one eye for its whole life: canvas_left always renders
         # PHOTOLEFT and canvas_right PHOTORIGHT, with their own transform and expression.
         self.canvas_left = QgsSgdSwmCanvas(True, self.qgis_main_canvas, QgsSgdSwmCanvas.FILTER_NONE, self)
@@ -852,6 +863,13 @@ class QSgdSwmWindow(QMainWindow):
         canvas_container.setContentsMargins(0, 0, 0, 0)
         canvas_container.setAutoFillBackground(False)
         outer_layout.addWidget(canvas_container)
+        self._canvas_container = canvas_container
+
+        if self._pluraview.is_dual_screen:
+            canvas_container.setStyleSheet("")
+            self._canvas_layout = None
+            self._apply_stereo_composition()
+            return None
 
         if self.stereo_id <= 2:
             # Overlayed stereo modes share the same viewport.
@@ -891,7 +909,7 @@ class QSgdSwmWindow(QMainWindow):
         display slot, and slots own the stereo filter and the mirror transform.
         """
         layout = self._canvas_layout
-        if layout is None or not self.canvas_left or not self.canvas_right:
+        if not self.canvas_left or not self.canvas_right:
             return
 
         first, second = self.canvas_left, self.canvas_right
@@ -901,6 +919,13 @@ class QSgdSwmWindow(QMainWindow):
         filter_first, filter_second = self._stereo_slot_filters()
         first.set_filter(filter_first)
         second.set_filter(filter_second)
+
+        if self._pluraview.is_dual_screen:
+            self._pluraview.place(self._canvas_container, first, second)
+            return
+
+        if layout is None:
+            return
 
         if self.stereo_id <= 2:
             # Stacked modes: the slot is the filter, widget order carries no meaning.
@@ -935,6 +960,14 @@ class QSgdSwmWindow(QMainWindow):
         """Applies or clears the horizontal mirror used by mirrored stereo layouts."""
         if canvas:
             canvas.setTransform(QTransform().scale(-1, 1) if mirrored else QTransform())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._pluraview.refresh()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self._pluraview.refresh()
 
     def _schedule_canvas_refresh(self):
         """Coalesces repeated refresh requests into one repaint per event loop."""
@@ -2287,7 +2320,13 @@ class QSgdSwmWindow(QMainWindow):
 
         if screen_count == 1:
             return "There is only one screen available. Need at least two screens."
-        elif screen_count == 2:
+
+        if self.stereo_id == PLURAVIEW_STEREO_ID:
+            error = self._pluraview.resolve_screens(screens, current_screen)
+            if error != NOT_DUAL_SCREEN:
+                return error
+
+        if screen_count == 2:
             # Automatically select the other screen
             swm_screen = screens[1] if screens[0] == current_screen else screens[0]
         else:

@@ -75,9 +75,19 @@ class SgdSwmPlugin:
                 self.window = None
                 return
 
-        self.window.show()
-        self.window.raise_()
-        self.window.activateWindow()
+            window = self.window
+            window.destroyed.connect(lambda: self._clear_window_reference(window))
+
+        window = self.window
+        window.show()
+        if window.init_error:
+            return
+        window.raise_()
+        window.activateWindow()
+
+    def _clear_window_reference(self, window):
+        if self.window is window:
+            self.window = None
 
     def unload(self):
         # Remove the action from the menu and toolbar
@@ -89,7 +99,9 @@ class SgdSwmPlugin:
             pass
 
         if self.window:
-            self.window.close()
+            from qgis.PyQt import sip
+            if not sip.isdeleted(self.window):
+                self.window.close()
             self.window = None
 
         if self.action is not None:

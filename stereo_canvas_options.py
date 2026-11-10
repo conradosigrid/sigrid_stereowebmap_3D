@@ -866,6 +866,7 @@ class StereoCanvasToolbar:
         self._action_prevent_cursor_from_stereo_display = None
         self._action_show_main_canvas_limits = None
         self._action_invert_left_right = None
+        self._action_false_color_irgb = None
         self._action_restore_defaults = None
         self._build()
 
@@ -1038,6 +1039,9 @@ class StereoCanvasToolbar:
         self._action_invert_left_right = add_toggle_option(
             "Invert left/right stereo images", self._on_invert_left_right_toggled
         )
+        self._action_false_color_irgb = add_toggle_option(
+            "False color (IRG)", self._on_false_color_irgb_toggled
+        )
 
         options_menu.addSeparator()
         self._action_restore_defaults = QAction("Restore default options", options_menu)
@@ -1127,6 +1131,7 @@ class StereoCanvasToolbar:
             self._action_prevent_cursor_from_stereo_display = None
             self._action_show_main_canvas_limits = None
             self._action_invert_left_right = None
+            self._action_false_color_irgb = None
             self._action_restore_defaults = None
             return
 
@@ -1160,6 +1165,7 @@ class StereoCanvasToolbar:
         self._action_prevent_cursor_from_stereo_display = None
         self._action_show_main_canvas_limits = None
         self._action_invert_left_right = None
+        self._action_false_color_irgb = None
         self._action_restore_defaults = None
 
     @staticmethod
@@ -1213,6 +1219,11 @@ class StereoCanvasToolbar:
         if self._action_invert_left_right is not None:
             blocker = QSignalBlocker(self._action_invert_left_right)
             self._action_invert_left_right.setChecked(bool(self.window.invert_left_right))
+            del blocker
+
+        if self._action_false_color_irgb is not None:
+            blocker = QSignalBlocker(self._action_false_color_irgb)
+            self._action_false_color_irgb.setChecked(bool(getattr(self.window, 'false_color_irgb', False)))
             del blocker
 
         self.set_z_status(float(self.window._z_proj_plane), float(self.window._z_cursor))
@@ -1282,6 +1293,10 @@ class StereoCanvasToolbar:
     def _on_invert_left_right_toggled(self, checked: bool):
         if self.window:
             self.window.set_invert_left_right(checked)
+
+    def _on_false_color_irgb_toggled(self, checked: bool):
+        if self.window:
+            self.window.set_false_color_irgb(checked)
 
     def _on_restore_default_options(self):
         if self.window:

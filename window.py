@@ -33,12 +33,13 @@ import re
 import math
 import time
 from urllib.parse import parse_qsl
+from contextlib import nullcontext
 from typing import Dict, Any, Set, Tuple, Optional, List, cast
 
 # SWM libraries
 from .canvas import QgsSgdSwmCanvas
 from .stereo_canvas_options import StereoCanvasOptions, StereoCanvasToolbar
-from .pluraview import PluraViewLayout, PLURAVIEW_STEREO_ID, PLURAVIEW_MODE_LABEL, NOT_DUAL_SCREEN
+from .quadbuffer import QuadBufferStereoWidget, QUAD_BUFFER_STEREO_ID, QUAD_BUFFER_MODE_LABEL, stereo_default_format
 from .utils import is_z_layer, is_sgd_swm_layer
 
 
@@ -57,11 +58,12 @@ class QSgdSwmWindow(QMainWindow):
         self.network_manager = None
         self.stereo_id = 0
         self.swm_screen_geometry = None
-        self._pluraview = PluraViewLayout(self)
         self.canvas_left = None
         self.canvas_right = None
         self._canvas_layout = None
         self._canvas_container = None
+        self._quad_buffer = None
+        self._quad_buffer_failure_pending = False
         self.init_error = None
         self.iface = iface
         # Cached fixed CRS of SWM service (from capabilities/layer metadata)
@@ -99,11 +101,11 @@ class QSgdSwmWindow(QMainWindow):
         if self.qgis_main_canvas and hasattr(self.qgis_main_canvas, 'rotation'):
             self._main_canvas_rotation_at_start = float(self.qgis_main_canvas.rotation())
 
-        # Stereo mode must be known before the screen layout is resolved:
-        # PluraView spans the two panels of the beam-splitter display.
         self.init_error = self._select_stereo_mode()
         if self.init_error:
             return
+        if self.stereo_id == QUAD_BUFFER_STEREO_ID:
+            self.setWindowOpacity(0.0)
 
         # Set the screen for the Swm Window
         self.init_error = self.set_screen()
@@ -112,7 +114,10 @@ class QSgdSwmWindow(QMainWindow):
 
         # Mount plugin window. Composition state must exist before mounting.
         self.invert_left_right = False
-        self.init_error = self.configure_canvases()
+        with stereo_default_format() if self.stereo_id == QUAD_BUFFER_STEREO_ID else nullcontext():
+            self.init_error = self.configure_canvases()
+            if self.stereo_id == QUAD_BUFFER_STEREO_ID and not self.init_error:
+                self.winId()
         if self.init_error:
             self.iface.messageBar().pushCritical("SWM-3D", self.init_error)
             return
@@ -130,6 +135,8 @@ class QSgdSwmWindow(QMainWindow):
         self._show_z_text_option = True
         # When True, the main canvas extent rectangle is drawn on stereo canvases.
         self.show_main_canvas_limits = True
+        # When True, SWM WMS requests use false color (IRG) photo styles.
+        self.false_color_irgb = False
 
         self._load_ui_option_states()
         # Global filter can be removed on close and must be reinstalled on reopen.
@@ -178,6 +185,8 @@ class QSgdSwmWindow(QMainWindow):
         """
         Virtual method inherited from QWidget / QMainWindow.
         """
+        if self._shutting_down:
+            return
         if self._in_show_event_startup:
             super().showEvent(event)
             return
@@ -187,13 +196,26 @@ class QSgdSwmWindow(QMainWindow):
         self._install_global_event_filter()
         try:
             super().showEvent(event)
+            if self._quad_buffer_failure_pending:
+                return
             self._setup_main_canvas_north_indicator()
+            if self._quad_buffer_failure_pending:
+                return
             self._sync_canvases_destination_crs()
+            if self._quad_buffer_failure_pending:
+                return
             self._complete_startup_stereo_sync()
+            if self._quad_buffer_failure_pending:
+                return
             self._finish_startup_ui()
         finally:
-            self._in_show_event_startup = False
-            self._release_project_sync_lock()
+            try:
+                if not self._quad_buffer_failure_pending:
+                    self._release_project_sync_lock()
+            finally:
+                self._in_show_event_startup = False
+                if self._quad_buffer_failure_pending:
+                    self.close()
 
     def _project_sync_blocked(self) -> bool:
         """Semaphore state: True while startup or shutdown owns the plugin/project interaction."""
@@ -308,13 +330,13 @@ class QSgdSwmWindow(QMainWindow):
         self._update_main_canvas_north_indicator()
 
     def _run_startup_layer_sync(self):
-        if self._startup_layer_sync_done:
+        if self._startup_layer_sync_done or self._quad_buffer_failure_pending or self._shutting_down:
             return
         self._startup_layer_sync_done = True
         self._sync_canvases_layers(schedule_refresh=True)
 
     def _complete_startup_stereo_sync(self):
-        if self._startup_layer_sync_done:
+        if self._startup_layer_sync_done or self._quad_buffer_failure_pending or self._shutting_down:
             return
         self._apply_stereo_canvas_extents_synced()
         self._run_startup_layer_sync()
@@ -389,6 +411,8 @@ class QSgdSwmWindow(QMainWindow):
         self._shutting_down = True
         self._project_sync_locked = True
         try:
+            if self._quad_buffer is not None:
+                self._quad_buffer.shutdown()
             # Clean up event filter
             self._remove_global_event_filter()
             self._disconnect_project_signals()
@@ -834,7 +858,7 @@ class QSgdSwmWindow(QMainWindow):
             "1 Anaglyph",
             "2 Interlaced",
             "3 Side by side",
-            PLURAVIEW_MODE_LABEL,
+            QUAD_BUFFER_MODE_LABEL,
             "5 Mirror right",
             "6 Mirror up",
         ]
@@ -842,6 +866,10 @@ class QSgdSwmWindow(QMainWindow):
         if not ok:
             return "Canceled"
         self.stereo_id = int(stereo_choice.split()[0])
+        if self.stereo_id == QUAD_BUFFER_STEREO_ID and not hasattr(QuadBufferStereoWidget, "currentTargetBuffer"):
+            error = "QuadBuffer requires QGIS with Qt 6.5 or newer."
+            self.iface.messageBar().pushCritical("SWM-3D", error)
+            return error
         return None
 
     def configure_canvases(self):
@@ -865,13 +893,18 @@ class QSgdSwmWindow(QMainWindow):
         outer_layout.addWidget(canvas_container)
         self._canvas_container = canvas_container
 
-        if self._pluraview.is_dual_screen:
-            canvas_container.setStyleSheet("")
-            self._canvas_layout = None
-            self._apply_stereo_composition()
-            return None
-
-        if self.stereo_id <= 2:
+        if self.stereo_id == QUAD_BUFFER_STEREO_ID:
+            layout = QStackedLayout(canvas_container)
+            layout.setStackingMode(QStackedLayout.StackingMode.StackAll)
+            layout.addWidget(self.canvas_left)
+            layout.addWidget(self.canvas_right)
+            self._quad_buffer = QuadBufferStereoWidget(
+                self._on_quad_buffer_unavailable, canvas_container,
+                on_stereo_available=self._on_quad_buffer_available,
+            )
+            layout.addWidget(self._quad_buffer)
+            layout.setCurrentWidget(self._quad_buffer)
+        elif self.stereo_id <= 2:
             # Overlayed stereo modes share the same viewport.
             # Prevent white flashes between stacked-canvas frames.
             canvas_container.setStyleSheet("background: transparent;")
@@ -920,8 +953,10 @@ class QSgdSwmWindow(QMainWindow):
         first.set_filter(filter_first)
         second.set_filter(filter_second)
 
-        if self._pluraview.is_dual_screen:
-            self._pluraview.place(self._canvas_container, first, second)
+        if self._quad_buffer is not None:
+            self._apply_horizontal_mirror(first, False)
+            self._apply_horizontal_mirror(second, False)
+            self._quad_buffer.set_sources(first, second)
             return
 
         if layout is None:
@@ -943,6 +978,20 @@ class QSgdSwmWindow(QMainWindow):
         layout.addWidget(first)
         layout.addWidget(second)
 
+    def _on_quad_buffer_available(self):
+        if not self._shutting_down and not self._quad_buffer_failure_pending and self._quad_buffer is not None:
+            self.setWindowOpacity(1.0)
+
+    def _on_quad_buffer_unavailable(self):
+        if self._shutting_down or self._quad_buffer_failure_pending or self._quad_buffer is None:
+            return
+        self._quad_buffer_failure_pending = True
+        self._quad_buffer.shutdown()
+        self.init_error = "OpenGL quad-buffer stereo is unavailable on this display/driver."
+        self.iface.messageBar().pushWarning("SWM-3D", self.init_error)
+        if not self._in_show_event_startup:
+            self.close()
+
     def _configure_overlay_canvases(self):
         """Makes both stereo canvases transparent when stacked."""
         for canvas in (self.canvas_left, self.canvas_right):
@@ -960,14 +1009,6 @@ class QSgdSwmWindow(QMainWindow):
         """Applies or clears the horizontal mirror used by mirrored stereo layouts."""
         if canvas:
             canvas.setTransform(QTransform().scale(-1, 1) if mirrored else QTransform())
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._pluraview.refresh()
-
-    def moveEvent(self, event):
-        super().moveEvent(event)
-        self._pluraview.refresh()
 
     def _schedule_canvas_refresh(self):
         """Coalesces repeated refresh requests into one repaint per event loop."""
@@ -1255,6 +1296,19 @@ class QSgdSwmWindow(QMainWindow):
         self._save_ui_option_states()
         self._update_control_toolbar_state()
 
+    def set_false_color_irgb(self, value: bool):
+        """Toggle false color (IRG) styles for SWM WMS photo requests."""
+        value = bool(value)
+        if value == self.false_color_irgb:
+            return
+        self.false_color_irgb = value
+        self._commit_configuration_change()
+        self._update_control_toolbar_state()
+        # The style changes the WMS layer URL, so force a full layer re-sync
+        # to rebuild the SWM layers with the new style.
+        self._last_layers_sync_signature = None
+        self._schedule_layers_sync()
+
     def _ui_context_option_state(self) -> Dict[str, Any]:
         return {
             "show_z_text": bool(self._show_z_text_option),
@@ -1263,6 +1317,7 @@ class QSgdSwmWindow(QMainWindow):
             "prevent_cursor_from_stereo_display": bool(self.prevent_cursor_from_stereo_display),
             "show_main_canvas_limits": bool(self.show_main_canvas_limits),
             "invert_left_right": bool(self.invert_left_right),
+            "false_color_irgb": bool(self.false_color_irgb),
         }
 
     def _project_parameter_state(self) -> Dict[str, Any]:
@@ -1319,6 +1374,7 @@ class QSgdSwmWindow(QMainWindow):
             self.prevent_cursor_from_stereo_display = True
             self.show_main_canvas_limits = True
             self.invert_left_right = False
+            self.false_color_irgb = False
             if self.canvas_left:
                 self.canvas_left.set_show_z_text_overlay(True)
                 self.canvas_left.set_show_main_canvas_limits(True)
@@ -1369,6 +1425,7 @@ class QSgdSwmWindow(QMainWindow):
                     self._apply_loaded_bool("prevent_cursor_from_stereo_display", parsed_options.get("prevent_cursor_from_stereo_display"), default=True)
                     self._apply_loaded_bool("show_main_canvas_limits", parsed_options.get("show_main_canvas_limits"), default=True)
                     self._apply_loaded_bool("invert_left_right", parsed_options.get("invert_left_right"), default=False)
+                    self._apply_loaded_bool("false_color_irgb", parsed_options.get("false_color_irgb"), default=False)
 
             params_data = ""
             project = QgsProject.instance()
@@ -2269,10 +2326,11 @@ class QSgdSwmWindow(QMainWindow):
         self._trace(f"NET: finished {self._extract_wms_request_brief(request_url)}")
 
         # Check whether the reply belongs to SWM and is valid
-        # Requests from the main QGIS screen come as PhotoRight or PhotoLeft.
+        # Requests from the main QGIS screen come as PhotoRight or PhotoLeft
+        # (or IRGPhotoRight/IRGPhotoLeft when the false color option is active).
         # We use that uppercase style tag difference to filter them.
-        is_photo_left = re.search(r'STYLES=PHOTOLEFT', request_url) is not None
-        is_photo_right = re.search(r'STYLES=PHOTORIGHT', request_url) is not None
+        is_photo_left = re.search(r'STYLES=(?:IRG)?PhotoLeft', request_url) is not None
+        is_photo_right = re.search(r'STYLES=(?:IRG)?PhotoRight', request_url) is not None
         is_rotation_probe = re.search(r'(?:[?&])SWM_ROTATION_PROBE=1(?:&|$)', request_url, flags=re.IGNORECASE) is not None
         if is_rotation_probe:
             return
@@ -2320,11 +2378,6 @@ class QSgdSwmWindow(QMainWindow):
 
         if screen_count == 1:
             return "There is only one screen available. Need at least two screens."
-
-        if self.stereo_id == PLURAVIEW_STEREO_ID:
-            error = self._pluraview.resolve_screens(screens, current_screen)
-            if error != NOT_DUAL_SCREEN:
-                return error
 
         if screen_count == 2:
             # Automatically select the other screen

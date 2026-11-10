@@ -62,9 +62,9 @@ Use **ALT + mouse wheel** in the main window to adjust the **cursor Z** value, w
 1. Install the plugin from ZIP in QGIS.
 2. Load the required layers into the main window. One of them must be a **StereowebMap® photogrammetric flight WMS** service. Example: [https://fenix3d-des.tragsatec.es:8083/](https://fenix3d-des.tragsatec.es:8083/).
 3. Launch the plugin and open the stereo window on a second monitor. If you have more than two monitors, it will ask you which one to open the photogrammetry window on. If you only have two, it will open it directly on the monitor where QGIS is not open.
-4. Select stereo mode: Anaglyph, Interlaced, Side by side, PluraView, Mirror right, Mirror up.
+4. Select stereo mode: Anaglyph, Interlaced, Side by side, QuadBuffer, Mirror right, Mirror up.
 
-   **PluraView**: software stereo composition for beam-splitter displays such as the 3D PluraView, without OpenGL quad-buffer. If the two panels are exposed as two independent screens, the plugin asks for the upper and lower panel and opens a frameless window spanning both, sending one full-resolution eye image to each panel. If the display is driven as a single spanned screen, the window is split into top and bottom halves instead.
+  **QuadBuffer** requires QGIS with Qt >= 6.5 and an OpenGL stereo-capable graphics driver and display. Each eye is sent to its own stereo buffer. The stereo window stays invisible until stereo support is confirmed. If stereo buffers are unavailable, a warning is shown and the window closes without switching modes.
 5. Navigate in the main QGIS canvas (pan, zoom, tools).
 6. Adjust cursor depth with **ALT + mouse wheel**.
 
@@ -76,9 +76,10 @@ Expected behavior:
 
 ## 5. Changes
 
-### Version 0.7.6
+### Version 0.7.7
 
-- Replaced the *Beam splitter* stereo mode with a dedicated **PluraView** mode that composes the stereo pair by software (no quad-buffer), one eye per PluraView panel.
+- Grouped scene-change and canvas-refresh notifications to avoid discontinuities during editing.
+- Fixed CRS handling when the WMS request and the photogrammetric flight use different coordinate systems. The flight CRS is read from the `sigrid_crssrc` response header, not inferred from the WMS layer CRS. Vector geometries and interactive overlays follow the same flight-CRS projection path.
 
 ### Version 0.7.5
 
@@ -330,3 +331,22 @@ What a regression test means here
 ### 13.3 Regression checks
 
 *Reserved for future notes about manual smoke tests, reproduction steps, and validation checks.*
+
+### 13.4 Photogrammetric CRS pipeline
+
+- `sigrid_crssrc` in each SWM response identifies the flight CRS. EPSG identifiers (for example, `EPSG:25830`) and numeric EPSG codes are accepted.
+- `SIGRID_PhtTransWorld3DToPhoto` expects coordinates in that flight CRS.
+- `SIGRID_PhtTransPhotoToCanvas` returns projection-plane coordinates in the flight CRS, not in the requested output CRS.
+- Z-enabled vectors follow: source CRS -> flight CRS -> photogrammetric projection -> output CRS. Geometry Generators return the projected geometry to the source layer CRS first, so the normal QGIS renderer performs the final conversion to the stereo canvas CRS.
+- Cursors, vertex markers, rubber bands, viewport limits and the Z label use the same flight/output CRS distinction. Inverse projection converts canvas coordinates back to the flight CRS before intersecting the camera ray with a Z plane.
+- The stereo canvas CRS remains the WMS layer CRS; changing the request CRS does not redefine the flight CRS.
+- A missing or invalid `sigrid_crssrc` disables the photogrammetric model for that eye, restores ordinary 2D vector rendering and writes a warning to the QGIS log instead of assuming that the request CRS is the flight CRS.
+
+Automated checks require a QGIS Python environment. On an OSGeo4W installation, run:
+
+```bat
+set QT_QPA_PLATFORM=offscreen
+C:\OSGeo4W\bin\python-qgis.bat -m unittest discover -s tests -p test_crs_pipeline.py
+```
+
+These checks exercise different source/flight/output CRS combinations, actual QGIS vector rendering, Z preservation, interactive projection, inverse projection and invalid headers.

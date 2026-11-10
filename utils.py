@@ -11,6 +11,8 @@ modules.
 
 """
 import re
+from html import unescape
+from qgis.PyQt.QtCore import QCoreApplication
 from qgis.core import QgsMapLayer, QgsWkbTypes
 
 
@@ -29,10 +31,26 @@ def is_sgd_swm_layer(layer):
     """Checks if the layer is a Sigrid StereoWebMap layer."""
     ret = layer.type() == QgsMapLayer.RasterLayer and layer.providerType() == 'wms'
     if ret:
-        # SgdWmsPhtLyrId = "SigridSwmFlightService"
-        SgdWmsPhtLyrId = "SigridPhotogrammetricFlightService"
-        metadata_html = layer.dataProvider().htmlMetadata()
-        ret = re.search(SgdWmsPhtLyrId, metadata_html) is not None
+        service_keyword = "SigridPhotogrammetricFlightService"
+        metadata_html = layer.dataProvider().htmlMetadata() or ""
+        ret = re.search(service_keyword, metadata_html) is not None
+
+        keywords_label = QCoreApplication.translate("QgsWmsProvider", "Keywords")
+        keywords_row = re.search(
+            rf"<tr>\s*<td>\s*{re.escape(keywords_label)}\s*</td>\s*<td>(.*?)</td>\s*</tr>",
+            metadata_html,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if keywords_row:
+            service_keywords = re.split(
+                r"<br\s*/?>",
+                keywords_row.group(1),
+                flags=re.IGNORECASE,
+            )
+            ret = ret or any(
+                unescape(re.sub(r"<[^>]+>", "", keyword)).strip() == service_keyword
+                for keyword in service_keywords
+            )
     return ret
 
 

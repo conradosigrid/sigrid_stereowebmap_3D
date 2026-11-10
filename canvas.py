@@ -71,6 +71,7 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
 
         # Transformation world to projection plane for this canvas eye
         self.trf_wld2prp = None
+        self._flight_crs: Optional[QgsCoordinateReferenceSystem] = None
 
         # Cursor marker (must be created before item synchronization)
         # Two overlapped markers create a black outline with white center.
@@ -103,6 +104,10 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         # syncing main-canvas items into a half-constructed canvas crashes Qt.
         self._canvas_items_sync_active = False
         self._canvas_items_signals_connected = False
+        self._canvas_items_sync_timer = QTimer(self)
+        self._canvas_items_sync_timer.setSingleShot(True)
+        self._canvas_items_sync_timer.setInterval(16)
+        self._canvas_items_sync_timer.timeout.connect(self._sync_canvas_items)
 
         self.layer_swm = None
         self.layers_z = []
@@ -320,6 +325,7 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
             pnt_wrl = QgsPoint(point_wrl.x(), point_wrl.y(), z)
             pnt_prj = self.trf_wld2prp.execute_wrl2prp(pnt_wrl)
             if pnt_prj:
+                pnt_prj = self._reproject_projection_point(pnt_prj)
                 self.cursor_marker.setCenter(pnt_prj)
                 self.cursor_marker_inner.setCenter(pnt_prj)
                 self.cursor_marker.show()
@@ -328,8 +334,11 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
                     self.update()
                 return
 
-        self.cursor_marker.setCenter(point_xy)
-        self.cursor_marker_inner.setCenter(point_xy)
+        source_crs = self.qgis_main_canvas.mapSettings().destinationCrs()
+        canvas_crs = self.mapSettings().destinationCrs()
+        canvas_point = QgsCoordinateTransform(source_crs, canvas_crs, QgsProject.instance()).transform(point_xy)
+        self.cursor_marker.setCenter(canvas_point)
+        self.cursor_marker_inner.setCenter(canvas_point)
         self.cursor_marker.show()
         self.cursor_marker_inner.show()
         if self.filter != self.FILTER_NONE:
@@ -361,9 +370,10 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
             projection_anchor_xy = coord_transform.toMapCoordinates(x_px, y_px)
             z_base = float(getattr(self.parent, '_z_proj_plane', 0.0)) if self.parent else 0.0
             if self.trf_wld2prp and self._is_stereo_projection_active():
+                projection_anchor_xy = self._reproject_projection_point(projection_anchor_xy, reverse=True)
                 self._z_text_world_anchor_xy = self.trf_wld2prp.execute_prp2wrl_at_z(projection_anchor_xy, z_base)
             else:
-                self._z_text_world_anchor_xy = self._reproject_point_to_world(projection_anchor_xy)
+                self._z_text_world_anchor_xy = projection_anchor_xy
         except Exception:
             self._z_text_world_anchor_xy = None
 
@@ -386,6 +396,7 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
                 pnt_wrl = QgsPoint(self._z_text_world_anchor_xy.x(), self._z_text_world_anchor_xy.y(), z_cursor)
                 pnt_prj = self.trf_wld2prp.execute_wrl2prp(pnt_wrl)
                 if pnt_prj:
+                    pnt_prj = self._reproject_projection_point(pnt_prj)
                     coord_transform = self.getCoordinateTransform()
                     if coord_transform:
                         canvas_point = coord_transform.transform(QgsPointXY(pnt_prj.x(), pnt_prj.y()))
@@ -420,7 +431,7 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
 
             # Connect to main canvas signals for reactive synchronization
             if hasattr(self.qgis_main_canvas, 'mapCanvasRefreshed'):
-                self.qgis_main_canvas.mapCanvasRefreshed.connect(self._sync_canvas_items)
+                self.qgis_main_canvas.mapCanvasRefreshed.connect(self._schedule_canvas_items_sync)
 
             # Connect to scene signals to detect item changes
             if hasattr(self.qgis_main_canvas, 'scene') and self.qgis_main_canvas.scene():
@@ -430,6 +441,13 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
 
         # No-op while the parent semaphore is held.
         self._sync_canvas_items()
+
+    def _schedule_canvas_items_sync(self, *_args):
+        """Coalesces frequent scene/render notifications into at most one sync per frame."""
+        if not self._canvas_items_sync_active or self._parent_sync_blocked():
+            return
+        if not self._canvas_items_sync_timer.isActive():
+            self._canvas_items_sync_timer.start()
 
     def _on_scene_changed(self, regions):
         """
@@ -450,7 +468,7 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
 
         # Synchronize only when there are meaningful changes
         if regions:  # Changed regions exist
-            self._sync_canvas_items()
+            self._schedule_canvas_items_sync()
     
     def _sync_canvas_items(self):
         """
@@ -534,18 +552,35 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
 
     def _get_world_crs(self) -> Optional[QgsCoordinateReferenceSystem]:
         """
-        Returns the "world" CRS expected by the photogrammetric transform.
-        Uses the SWM layer CRS when available.
+        Returns the flight CRS while projecting, otherwise the canvas CRS.
         """
-        if self.layer_swm:
-            swm_crs = self.layer_swm.crs()
-            if swm_crs and swm_crs.isValid():
-                return swm_crs
-        return None
+        if self.trf_wld2prp and self._is_stereo_projection_active():
+            return self._flight_crs
+        return self.mapSettings().destinationCrs()
+
+    def _projection_crs_transform(self, reverse: bool = False) -> Optional[QgsCoordinateTransform]:
+        """Transforms between the flight projection plane and the stereo canvas."""
+        flight_crs = self._flight_crs
+        canvas_crs = self.mapSettings().destinationCrs()
+        if not flight_crs or not flight_crs.isValid() or not canvas_crs.isValid():
+            raise ValueError("Missing valid flight or output CRS for SWM projection")
+        if flight_crs == canvas_crs:
+            return None
+        source, target = (canvas_crs, flight_crs) if reverse else (flight_crs, canvas_crs)
+        return QgsCoordinateTransform(source, target, QgsProject.instance())
+
+    def _reproject_projection_point(self, point: QgsPointXY, reverse: bool = False) -> QgsPointXY:
+        try:
+            transform = self._projection_crs_transform(reverse)
+            return transform.transform(point) if transform is not None else point
+        except Exception as e:
+            QgsMessageLog.logMessage(f"CRS: Error converting SWM projection plane: {str(e)}",
+                                     "SWM-3D", Qgis.Warning)
+            raise
 
     def _reproject_point_to_world(self, point_xy: QgsPointXY) -> QgsPointXY:
         """
-        Reprojects a point from main canvas destination CRS to SWM world CRS.
+        Reprojects a main-canvas point to the flight CRS (canvas CRS in 2D).
         """
         try:
             world_crs = self._get_world_crs()
@@ -565,7 +600,7 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
 
     def _reproject_geometry_to_world(self, geom: QgsGeometry) -> QgsGeometry:
         """
-        Reprojects geometry from main canvas destination CRS to SWM world CRS.
+        Reprojects main-canvas geometry to the flight CRS (canvas CRS in 2D).
         """
         try:
             world_crs = self._get_world_crs()
@@ -838,8 +873,9 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
             proj = photo_to_proj(photo[0], photo[1], a, b, c)
             if not proj:
                 return None
-            return QgsPointXY(proj[0], proj[1])
-        except Exception:
+            return self._reproject_projection_point(QgsPointXY(proj[0], proj[1]))
+        except Exception as e:
+            QgsMessageLog.logMessage(f"Error projecting SWM marker: {str(e)}", "SWM-3D", Qgis.Warning)
             return None
 
     def _resolve_vertex_marker_z(self, source: QgsVertexMarker, center: QgsPointXY) -> float:
@@ -1169,6 +1205,25 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         return z_vals.copy() if z_vals else []
 
     def _transform_geometry(self, geom: QgsGeometry, source_rubber_band: QgsRubberBand) -> Optional[QgsGeometry]:
+        """Projects flight-CRS geometry and converts the plane to canvas coordinates."""
+        if not self._is_stereo_projection_active() or not self.trf_wld2prp or not geom or geom.isEmpty():
+            return geom
+        projected = self._transform_geometry_on_plane(geom, source_rubber_band)
+        if projected is None:
+            return None
+        try:
+            transform = self._projection_crs_transform()
+            if transform is not None:
+                projected = QgsGeometry(projected)
+                if projected.transform(transform) != 0:
+                    raise ValueError("Could not transform SWM projection geometry to output CRS")
+            return projected
+        except Exception as e:
+            QgsMessageLog.logMessage(f"CRS: Error converting SWM geometry to output CRS: {str(e)}",
+                                     "SWM-3D", Qgis.Warning)
+            return None
+
+    def _transform_geometry_on_plane(self, geom: QgsGeometry, source_rubber_band: QgsRubberBand) -> Optional[QgsGeometry]:
         """
         Transforms geometry using the 3D perspective projection.
         Uses the same math functions from the expressions module (perspective_swm_transform),
@@ -1361,6 +1416,7 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         if self.sync_in_progress:
             return
 
+        self._canvas_items_sync_timer.stop()
         self._sync_canvas_items()
 
     def set_canvas_items_sync_enabled(self, enabled: bool):
@@ -1374,10 +1430,11 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         else:
             self._canvas_items_sync_active = False
             self._canvas_items_signals_connected = False
+            self._canvas_items_sync_timer.stop()
             # Disconnect signals to disable synchronization
             try:
                 if hasattr(self.qgis_main_canvas, 'mapCanvasRefreshed'):
-                    self.qgis_main_canvas.mapCanvasRefreshed.disconnect(self._sync_canvas_items)
+                    self.qgis_main_canvas.mapCanvasRefreshed.disconnect(self._schedule_canvas_items_sync)
                 
                 if hasattr(self.qgis_main_canvas, 'scene') and self.qgis_main_canvas.scene():
                     scene = self.qgis_main_canvas.scene()
@@ -1393,11 +1450,12 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         """
         self._canvas_items_sync_active = False
         self._canvas_items_signals_connected = False
+        self._canvas_items_sync_timer.stop()
 
         # Disconnect signals
         try:
             if hasattr(self.qgis_main_canvas, 'mapCanvasRefreshed'):
-                self.qgis_main_canvas.mapCanvasRefreshed.disconnect(self._sync_canvas_items)
+                self.qgis_main_canvas.mapCanvasRefreshed.disconnect(self._schedule_canvas_items_sync)
             
             if hasattr(self.qgis_main_canvas, 'scene') and self.qgis_main_canvas.scene():
                 scene = self.qgis_main_canvas.scene()
@@ -1950,14 +2008,19 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
             for point in world_points:
                 photo_point = self.trf_wld2prp.execute_prp_wrl2pht(QgsPoint(point.x(), point.y(), z_base))
                 if photo_point is None:
-                    return world_points
+                    QgsMessageLog.logMessage("Could not project SWM viewport corner to photo",
+                                             "SWM-3D", Qgis.Warning)
+                    return None
                 projected_point = self.trf_wld2prp.execute_pht2prp(photo_point)
                 if projected_point is None:
-                    return world_points
-                projected_points.append(projected_point)
+                    QgsMessageLog.logMessage("Could not project SWM viewport corner to plane",
+                                             "SWM-3D", Qgis.Warning)
+                    return None
+                projected_points.append(self._reproject_projection_point(projected_point))
             return projected_points
-        except Exception:
-            return world_points
+        except Exception as e:
+            QgsMessageLog.logMessage(f"Error projecting SWM viewport: {str(e)}", "SWM-3D", Qgis.Warning)
+            return None
 
     def main_canvas_matching_extent(self) -> Optional[QgsRectangle]:
         """
@@ -2197,7 +2260,10 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
                     continue
                 swm_layer_found = True
                 sigrid_layer_main_url = layer_main.source()
-                style_value = 'PHOTOLEFT' if self.is_left else 'PHOTORIGHT'
+                style_value = 'PhotoLeft' if self.is_left else 'PhotoRight'
+                if self.parent and bool(getattr(self.parent, 'false_color_irgb', False)):
+                    # False color (IRG) option requests IRGPhotoLeft/IRGPhotoRight styles.
+                    style_value = f'IRG{style_value}'
                 sigrid_layer_self_url = re.sub(r'styles(=[^&]*)?', f'styles={style_value}', sigrid_layer_main_url, flags=re.IGNORECASE)
                 cached_swm = self._swm_layer_cache.get(sigrid_layer_self_url)
                 if cached_swm and cached_swm.isValid():
@@ -2319,33 +2385,34 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         """
         geometry_input_expr = "$geometry"
 
-        if not self._is_stereo_projection_active():
+        if not self._is_stereo_projection_active() or not self.trf_wld2prp:
             return geometry_input_expr
 
-        swm_authid = ""
-        if self.layer_swm and self.layer_swm.crs() and self.layer_swm.crs().isValid():
-            swm_authid = self.layer_swm.crs().authid()
+        flight_crs = self._get_world_crs()
+        if not flight_crs or not flight_crs.isValid():
+            raise ValueError("Missing valid flight CRS for SWM geometry expression")
+        flight_definition = flight_crs.authid() or flight_crs.toWkt()
 
         layer_authid = str(layer.customProperty("swm_source_authid", "")).strip()
         if not layer_authid:
             layer_crs = layer.crs()
             layer_authid = layer_crs.authid() if layer_crs and layer_crs.isValid() else ""
 
-        if swm_authid and layer_authid and swm_authid != layer_authid:
-            geometry_input_expr = f"transform($geometry,'{layer_authid}','{swm_authid}')"
-
-        # No transform loaded yet: keep 2D rendering path.
-        if not self.trf_wld2prp:
-            return geometry_input_expr
+        layer_definition = layer_authid or layer.crs().toWkt()
+        flight_literal = flight_definition.replace("'", "''")
+        layer_literal = layer_definition.replace("'", "''")
+        if flight_definition != layer_definition:
+            geometry_input_expr = f"transform($geometry,'{layer_literal}','{flight_literal}')"
 
         side = 'left' if self.is_left else 'right'
         perspective_expr = (
             f"perspective_swm_transform({geometry_input_expr},'{side}','{self.trf_wld2prp.txt_perspective}','{self.trf_wld2prp.txt_projective}')"
         )
 
-        if swm_authid and layer_authid and swm_authid != layer_authid:
-            # Return geometry to the layer CRS so QGIS render pipeline transforms once to canvas CRS.
-            return f"transform({perspective_expr},'{swm_authid}','{layer_authid}')"
+        if flight_definition != layer_definition:
+            # The plane is in flight CRS. QGIS expects layer CRS here and then
+            # transforms the generated geometry to the destination canvas CRS.
+            return f"transform({perspective_expr},'{flight_literal}','{layer_literal}')"
 
         return perspective_expr
 
@@ -2392,6 +2459,20 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         """
         Update photogrammetric transformation parameters from a SWM WMS reply.
         """
+        flight_definition = reply.rawHeader(b'sigrid_crssrc').data().decode('utf-8').strip()
+        if flight_definition.isdecimal():
+            flight_definition = f"EPSG:{flight_definition}"
+        flight_crs = QgsCoordinateReferenceSystem(flight_definition)
+        if not flight_crs.isValid():
+            self.trf_wld2prp = None
+            self._flight_crs = None
+            QgsMessageLog.logMessage(
+                f"CRS: Missing or invalid sigrid_crssrc header ({flight_definition!r}); "
+                "SWM photogrammetric projection disabled.",
+                "SWM-3D", Qgis.Warning,
+            )
+            self._apply_current_transform_to_z_layers()
+            return
         trf = TrfWldToPrjPln()
             
         # Get transform perspective point Z to photo from the reply headers
@@ -2402,6 +2483,7 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         txt_trf_pht2prp = reply.rawHeader(b'SIGRID_PhtTransPhotoToCanvas').data().decode('utf-8')
         trf.read_projective(txt_trf_pht2prp)
         
+        self._flight_crs = flight_crs
         self.trf_wld2prp = trf
         self._update_z_text_world_anchor()
 

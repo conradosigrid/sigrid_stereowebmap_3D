@@ -155,6 +155,13 @@ class QSgdSwmWindow(QMainWindow):
         self._canvas_refresh_timer.setSingleShot(True)
         self._canvas_refresh_timer.setInterval(0)
         self._canvas_refresh_timer.timeout.connect(self._run_canvas_refresh)
+        # State for extent recomputes triggered by a changed photogrammetric
+        # transform. Applied when a stereo render finishes (never mid-render),
+        # and capped per main-canvas view to avoid request ping-pong.
+        self._stereo_transform_changed_pending = False
+        self._stereo_extents_used_fallback = False
+        self._last_transform_reapply_main_signature: Optional[Tuple[Any, ...]] = None
+        self._transform_reapply_count = 0
 
         # Persist cursor Z into edited features on Z-enabled layers.
         self._layer_edit_hooks: Dict[str, Dict[str, Any]] = {}
@@ -1616,11 +1623,16 @@ class QSgdSwmWindow(QMainWindow):
 
         raw_extents = {canvas: canvas.main_canvas_matching_extent() for canvas in canvases}
         if any(extent is None for extent in raw_extents.values()):
+            # At least one eye cannot compute the rotation-aware extent (e.g. a
+            # viewport corner falls outside the photo, or no transform yet).
+            # Remember it so a later render-finished pass can recover alignment.
+            self._stereo_extents_used_fallback = True
             changed = False
             for canvas in canvases:
                 if self._apply_stereo_canvas_extent(canvas):
                     changed = True
             return changed
+        self._stereo_extents_used_fallback = False
 
         target_mupp = 0.0
         for canvas, extent in raw_extents.items():
@@ -2356,11 +2368,61 @@ class QSgdSwmWindow(QMainWindow):
                 return
 
             self._set_projection_plane_z(z_proj_plane)
-            if self.canvas_left:
-                self.canvas_left.update_data_from_wms_header(reply)
+            if self.canvas_left and self.canvas_left.update_data_from_wms_header(reply):
+                # Extents currently applied were computed with the previous
+                # transform. Reapplying is deferred to the render-finished hook
+                # (_on_stereo_canvas_render_finished): doing it here would cancel
+                # the in-flight render and race with the other eye's transform.
+                self._stereo_transform_changed_pending = True
         else:
-            if self.canvas_right:
-                self.canvas_right.update_data_from_wms_header(reply)
+            if self.canvas_right and self.canvas_right.update_data_from_wms_header(reply):
+                self._stereo_transform_changed_pending = True
+
+    def _fallback_extent_recoverable(self) -> bool:
+        """
+        True when the last extent application had to use the naive CRS fallback
+        but the rotation-aware matching extent has become computable since.
+        """
+        if not self._stereo_extents_used_fallback:
+            return False
+        canvases = [c for c in (self.canvas_left, self.canvas_right) if c]
+        if not canvases:
+            return False
+        return all(c.main_canvas_matching_extent() is not None for c in canvases)
+
+    def _on_stereo_canvas_render_finished(self, canvas):
+        """
+        Called by each stereo canvas at the end of a render cycle (mapCanvasRefreshed).
+        If a WMS reply of that cycle delivered a new photogrammetric transform
+        (view moved onto a different photo model), or the extents had to be set
+        through the naive fallback, the canvases show a shifted ground area and
+        the limits rectangle / Z label are drawn misaligned. Recompute the
+        matching extents here: both transforms are final at this point and no
+        in-flight render job gets cancelled.
+        Capped per main-canvas view to avoid ping-pong at photo-model boundaries.
+        """
+        if self._shutting_down or self._project_sync_blocked():
+            return
+        if not self._stereo_transform_changed_pending and not self._fallback_extent_recoverable():
+            return
+        # Wait until the other eye also finished: reapplying while its transform
+        # is still the outdated one would move its extent twice.
+        for other in (self.canvas_left, self.canvas_right):
+            if other and other is not canvas and other.isDrawing():
+                return  # its own render-finished notification re-enters here
+
+        main_signature = self._main_canvas_repaint_signature()
+        if main_signature != self._last_transform_reapply_main_signature:
+            self._last_transform_reapply_main_signature = main_signature
+            self._transform_reapply_count = 0
+        if self._transform_reapply_count >= 2:
+            self._stereo_transform_changed_pending = False
+            self._trace("EXTENT: transform reapply capped for current main view")
+            return
+        self._transform_reapply_count += 1
+        self._stereo_transform_changed_pending = False
+        changed = self._apply_stereo_canvas_extents_synced()
+        self._trace(f"EXTENT: post-render transform reapply changed={changed}")
 
     def keyPressEvent(self, event):
         """Only used to exit FullScreen mode."""

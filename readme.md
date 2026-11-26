@@ -47,9 +47,10 @@ Use **ALT + mouse wheel** in the main window to adjust the **cursor Z** value, w
 - **QGIS 4.2 stable** as the preferred production baseline.
 - One of the monitors should support stereoscopic system.
 - Access to the SWM photogrammetric WMS service. Currently available endpoints:
-- **If you are working on an intranet, change 'https://' to 'http://'**
-  - [https://fenix3d-des.tragsatec.es:8083/](https://fenix3d-des.tragsatec.es:8083/) (testing)
-  - [https://fenix3d-des.tragsatec.es:8084/](https://fenix3d-des.tragsatec.es:8084/) (development)
+- **Example photogrammetrics flights Spain PNOA'**
+  - [https://www.stereowebmap.com/cgi-bin/qgis_mapserv.fcgi.exe?MAP=S:/SWM/PNOA/06_QGis/PNOA_MA.qgz](https://www.stereowebmap.com/cgi-bin/qgis_mapserv.fcgi.exe?MAP=S:/SWM/PNOA/06_QGis/PNOA_MA.qgz)
+- **Example photogrammetrics urban flight Madrid'**
+  - [https://www.stereowebmap.com/cgi-bin/qgis_mapserv.fcgi.exe?MAP=S:/SWM/PNOA/06_QGis/PNOA_10.qgz/](https://www.stereowebmap.com/cgi-bin/qgis_mapserv.fcgi.exe?MAP=S:/SWM/PNOA/06_QGis/PNOA_10.qgz)
 
 ## 3. Installation and/or updating
 
@@ -60,10 +61,9 @@ Use **ALT + mouse wheel** in the main window to adjust the **cursor Z** value, w
 ## 4. Quick Start
 
 1. Install the plugin from ZIP in QGIS.
-2. Load the required layers into the main window. One of them must be a **StereowebMap® photogrammetric flight WMS** service. Example: [https://fenix3d-des.tragsatec.es:8083/](https://fenix3d-des.tragsatec.es:8083/).
+2. Load the required layers into the main window. One of them must be a **StereowebMap® photogrammetric flight WMS** service.
 3. Launch the plugin and open the stereo window on a second monitor. If you have more than two monitors, it will ask you which one to open the photogrammetry window on. If you only have two, it will open it directly on the monitor where QGIS is not open.
 4. Select stereo mode: Anaglyph, Interlaced, Side by side, QuadBuffer, Mirror right, Mirror up.
-
   **QuadBuffer** requires QGIS with Qt >= 6.5 and an OpenGL stereo-capable graphics driver and display. Each eye is sent to its own stereo buffer. The stereo window stays invisible until stereo support is confirmed. If stereo buffers are unavailable, a warning is shown and the window closes without switching modes.
 5. Navigate in the main QGIS canvas (pan, zoom, tools).
 6. Adjust cursor depth with **ALT + mouse wheel**.
@@ -216,10 +216,6 @@ Expected behavior:
 - This segment connects the last digitized vertex to the cursor position and is visible in the main canvas but not in the stereo canvases.
 - It could not be implemented in the stereo canvases because its handling is contained within QGIS's C++ code and is not accessible from Python. This is a purely graphical feature, so it was decided not to include it in the stereo canvases because it would complicate the stability and ease of tracking of the plugin's code.
 
-### The SWM server is experiencing problems with the quality of JPEG images
-
-- The JPEG images are being served in very low quality.
-- Request the images from the StereoWebMap server in **png** format instead of JPEG.
 
 ---
 

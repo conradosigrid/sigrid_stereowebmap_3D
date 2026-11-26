@@ -72,6 +72,9 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         # Transformation world to projection plane for this canvas eye
         self.trf_wld2prp = None
         self._flight_crs: Optional[QgsCoordinateReferenceSystem] = None
+        # Raw-header signature of the last applied photogrammetric transform.
+        # Used to detect photo-model changes so the window can recompute extents.
+        self._last_wms_transform_signature: Optional[Tuple[str, ...]] = None
 
         # Cursor marker (must be created before item synchronization)
         # Two overlapped markers create a black outline with white center.
@@ -2454,16 +2457,29 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
             self._pending_z_update = False
             self._apply_current_transform_to_z_layers()
         self._flush_pending_limits_update()
+        # Let the window recompute extents if this render cycle delivered a new
+        # photogrammetric transform (see _on_stereo_canvas_render_finished).
+        parent = self.parent
+        if parent is not None:
+            notifier = getattr(parent, '_on_stereo_canvas_render_finished', None)
+            if callable(notifier):
+                notifier(self)
 
-    def update_data_from_wms_header(self, reply):
+    def update_data_from_wms_header(self, reply) -> bool:
         """
         Update photogrammetric transformation parameters from a SWM WMS reply.
+        Returns True when the transform differs from the previously applied one
+        (e.g. the view moved onto a different photo model), so the parent window
+        can recompute the stereo extents that were derived from the old transform.
         """
         flight_definition = reply.rawHeader(b'sigrid_crssrc').data().decode('utf-8').strip()
         if flight_definition.isdecimal():
             flight_definition = f"EPSG:{flight_definition}"
         flight_crs = QgsCoordinateReferenceSystem(flight_definition)
         if not flight_crs.isValid():
+            transform_signature = ('invalid', flight_definition)
+            transform_changed = transform_signature != self._last_wms_transform_signature
+            self._last_wms_transform_signature = transform_signature
             self.trf_wld2prp = None
             self._flight_crs = None
             QgsMessageLog.logMessage(
@@ -2471,8 +2487,10 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
                 "SWM photogrammetric projection disabled.",
                 "SWM-3D", Qgis.Warning,
             )
-            self._apply_current_transform_to_z_layers()
-            return
+            # Defer Z-layer expression update to _on_own_canvas_refreshed so the
+            # in-flight render is not cancelled (no extra WMS GetMap request).
+            self._pending_z_update = True
+            return transform_changed
         trf = TrfWldToPrjPln()
             
         # Get transform perspective point Z to photo from the reply headers
@@ -2482,13 +2500,22 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         # Get transform photo to projection plane from the reply headers
         txt_trf_pht2prp = reply.rawHeader(b'SIGRID_PhtTransPhotoToCanvas').data().decode('utf-8')
         trf.read_projective(txt_trf_pht2prp)
+
+        transform_signature = (flight_definition, txt_trf_wrl2pht, txt_trf_pht2prp)
+        transform_changed = transform_signature != self._last_wms_transform_signature
+        self._last_wms_transform_signature = transform_signature
         
         self._flight_crs = flight_crs
         self.trf_wld2prp = trf
         self._update_z_text_world_anchor()
 
-        # Update Geometry Generator for Z layers
-        self._apply_current_transform_to_z_layers()
-        
+        # Update Geometry Generator for Z layers.
+        # Do NOT call _apply_current_transform_to_z_layers() here: this handler runs
+        # while the WMS render job is still in flight, so triggerRepaint() would
+        # cancel it and re-render ALL layers BEFORE the WMS image is cached,
+        # issuing a second identical GetMap request on every zoom/pan.
+        # Defer it to _on_own_canvas_refreshed (mapCanvasRefreshed), where the WMS
+        # image is already cached and the repaint is free of network requests.
         self._pending_z_update = True
         self.schedule_limits_update()
+        return transform_changed

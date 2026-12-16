@@ -39,6 +39,7 @@ from qgis.core import QgsSymbol, QgsSingleSymbolRenderer, QgsGeometryGeneratorSy
 from qgis.core import QgsCoordinateTransform, QgsCoordinateReferenceSystem, QgsProject
 from qgis.PyQt.QtGui import QColor, QWheelEvent, QImage, QPainter, QPixmap, QPen, QTransform
 from qgis.PyQt.QtCore import Qt, QTimer
+from qgis.PyQt.QtWidgets import QLabel
 from typing import Optional, Any, Dict, List, Tuple
 import os
 import hashlib
@@ -132,6 +133,11 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         # the WMS layer image is already cached, preventing a second WMS request.
         self._pending_z_update = False
         self._north_arrow_pixmap = QPixmap(os.path.join(os.path.dirname(__file__), "icons", "north_arrow.svg"))
+        self._render_hold_overlay = QLabel(self.viewport())
+        self._render_hold_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._render_hold_overlay.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._render_hold_overlay.setScaledContents(True)
+        self._render_hold_overlay.hide()
 
         overlay_color = QColor(Qt.GlobalColor.white) if self.filter != self.FILTER_NONE else QColor(0, 0, 0, 0)
         self.setCanvasColor(overlay_color)
@@ -148,6 +154,8 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         # The slot filter is assigned after construction, so this stays connected
         # permanently and _schedule_base_capture decides whether to capture.
         self.mapCanvasRefreshed.connect(self._schedule_base_capture)
+        self.renderStarting.connect(self._hold_render_frame)
+        self.mapCanvasRefreshed.connect(self._release_render_frame)
 
         # Deferred Z update: apply geometry expressions after the WMS layer has
         # finished rendering (cache populated), to avoid a second WMS GetMap request.
@@ -184,6 +192,30 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         if self.filter == self.FILTER_NONE:
             return
         QTimer.singleShot(0, self._capture_base_buffer)
+
+    def _uses_split_stereo_layout(self) -> bool:
+        """True when the stereo eyes occupy separate canvas panels."""
+        return bool(self.parent and getattr(self.parent, 'stereo_id', None) in (3, 5, 6))
+
+    def _hold_render_frame(self):
+        """Cover split-layout canvases with their last completed frame while rendering."""
+        if not self._uses_split_stereo_layout() or self._render_hold_overlay.isVisible():
+            return
+        viewport = self.viewport()
+        if viewport is None:
+            return
+        frame = viewport.grab()
+        if frame.isNull():
+            return
+        self._render_hold_overlay.setPixmap(frame)
+        self._render_hold_overlay.setGeometry(viewport.rect())
+        self._render_hold_overlay.raise_()
+        self._render_hold_overlay.show()
+
+    def _release_render_frame(self):
+        """Reveal the completed canvas frame after QGIS finishes rendering."""
+        if self._uses_split_stereo_layout() and self._render_hold_overlay.isVisible():
+            self._render_hold_overlay.hide()
 
     def _capture_base_buffer(self):
         """Capture the latest raw map image from viewport (no custom paintEvent post-processing)."""
@@ -1541,6 +1573,8 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
         """Keeps z_text world anchor in sync with viewport geometry changes."""
         super().resizeEvent(event)
         self._update_z_text_world_anchor()
+        if self._render_hold_overlay.isVisible():
+            self._render_hold_overlay.setGeometry(self.viewport().rect())
 
     # ============================================================================
     # == End of cursor handling in stereo canvas ==
@@ -2264,9 +2298,9 @@ class QgsSgdSwmCanvas(QgsMapCanvas):
                 swm_layer_found = True
                 sigrid_layer_main_url = layer_main.source()
                 style_value = 'PhotoLeft' if self.is_left else 'PhotoRight'
-                if self.parent and bool(getattr(self.parent, 'false_color_irgb', False)):
-                    # False color (IRG) option requests IRGPhotoLeft/IRGPhotoRight styles.
-                    style_value = f'IRG{style_value}'
+                if self.parent and bool(getattr(self.parent, 'false_color_cir', False)):
+                    # False color (Cir) option requests CirPhotoLeft/CirPhotoRight styles.
+                    style_value = f'Cir{style_value}'
                 sigrid_layer_self_url = re.sub(r'styles(=[^&]*)?', f'styles={style_value}', sigrid_layer_main_url, flags=re.IGNORECASE)
                 cached_swm = self._swm_layer_cache.get(sigrid_layer_self_url)
                 if cached_swm and cached_swm.isValid():

@@ -76,7 +76,7 @@ Expected behavior:
 
 ## 5. Changes
 
-### Version 0.7.7
+### Version 0.8.0
 
 - Grouped scene-change and canvas-refresh notifications to avoid discontinuities during editing.
 - Fixed CRS handling when the WMS request and the photogrammetric flight use different coordinate systems. The flight CRS is read from the `sigrid_crssrc` response header, not inferred from the WMS layer CRS. Vector geometries and interactive overlays follow the same flight-CRS projection path.
@@ -215,7 +215,6 @@ Expected behavior:
 
 - This segment connects the last digitized vertex to the cursor position and is visible in the main canvas but not in the stereo canvases.
 - It could not be implemented in the stereo canvases because its handling is contained within QGIS's C++ code and is not accessible from Python. This is a purely graphical feature, so it was decided not to include it in the stereo canvases because it would complicate the stability and ease of tracking of the plugin's code.
-
 
 ---
 

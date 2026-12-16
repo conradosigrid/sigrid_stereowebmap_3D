@@ -135,8 +135,8 @@ class QSgdSwmWindow(QMainWindow):
         self._show_z_text_option = True
         # When True, the main canvas extent rectangle is drawn on stereo canvases.
         self.show_main_canvas_limits = True
-        # When True, SWM WMS requests use false color (IRG) photo styles.
-        self.false_color_irgb = False
+        # When True, SWM WMS requests use false color (Cir) photo styles.
+        self.false_color_cir = False
 
         self._load_ui_option_states()
         # Global filter can be removed on close and must be reinstalled on reopen.
@@ -151,6 +151,10 @@ class QSgdSwmWindow(QMainWindow):
         self._layer_sync_timer.setSingleShot(True)
         self._layer_sync_timer.setInterval(50)
         self._layer_sync_timer.timeout.connect(self._sync_canvases_layers)
+        self._canvas_view_sync_timer = QTimer(self)
+        self._canvas_view_sync_timer.setSingleShot(True)
+        self._canvas_view_sync_timer.setInterval(100)
+        self._canvas_view_sync_timer.timeout.connect(self._sync_canvases_repaint)
         self._canvas_refresh_timer = QTimer(self)
         self._canvas_refresh_timer.setSingleShot(True)
         self._canvas_refresh_timer.setInterval(0)
@@ -238,7 +242,7 @@ class QSgdSwmWindow(QMainWindow):
         if main_canvas:
             main_canvas.xyCoordinates.connect(self._sync_canvases_cursor)          # mouse
             main_canvas.layersChanged.connect(self._schedule_layers_sync)          # new layers / ordering
-            main_canvas.extentsChanged.connect(self._sync_canvases_repaint)        # zoom and pan
+            main_canvas.extentsChanged.connect(self._schedule_canvases_repaint)    # coalesced zoom and pan
             if hasattr(main_canvas, 'scaleChanged'):
                 main_canvas.scaleChanged.connect(self._on_main_canvas_scale_changed)
             if hasattr(main_canvas, 'destinationCrsChanged'):
@@ -269,7 +273,7 @@ class QSgdSwmWindow(QMainWindow):
         canvas_slots = (
             ('xyCoordinates', self._sync_canvases_cursor),
             ('layersChanged', self._schedule_layers_sync),
-            ('extentsChanged', self._sync_canvases_repaint),
+            ('extentsChanged', self._schedule_canvases_repaint),
             ('scaleChanged', self._on_main_canvas_scale_changed),
             ('destinationCrsChanged', self._on_main_canvas_crs_changed),
         )
@@ -1303,12 +1307,12 @@ class QSgdSwmWindow(QMainWindow):
         self._save_ui_option_states()
         self._update_control_toolbar_state()
 
-    def set_false_color_irgb(self, value: bool):
-        """Toggle false color (IRG) styles for SWM WMS photo requests."""
+    def set_false_color_cir(self, value: bool):
+        """Toggle false color (Cir) styles for SWM WMS photo requests."""
         value = bool(value)
-        if value == self.false_color_irgb:
+        if value == self.false_color_cir:
             return
-        self.false_color_irgb = value
+        self.false_color_cir = value
         self._commit_configuration_change()
         self._update_control_toolbar_state()
         # The style changes the WMS layer URL, so force a full layer re-sync
@@ -1324,7 +1328,7 @@ class QSgdSwmWindow(QMainWindow):
             "prevent_cursor_from_stereo_display": bool(self.prevent_cursor_from_stereo_display),
             "show_main_canvas_limits": bool(self.show_main_canvas_limits),
             "invert_left_right": bool(self.invert_left_right),
-            "false_color_irgb": bool(self.false_color_irgb),
+            "false_color_cir": bool(self.false_color_cir),
         }
 
     def _project_parameter_state(self) -> Dict[str, Any]:
@@ -1381,7 +1385,7 @@ class QSgdSwmWindow(QMainWindow):
             self.prevent_cursor_from_stereo_display = True
             self.show_main_canvas_limits = True
             self.invert_left_right = False
-            self.false_color_irgb = False
+            self.false_color_cir = False
             if self.canvas_left:
                 self.canvas_left.set_show_z_text_overlay(True)
                 self.canvas_left.set_show_main_canvas_limits(True)
@@ -1432,7 +1436,7 @@ class QSgdSwmWindow(QMainWindow):
                     self._apply_loaded_bool("prevent_cursor_from_stereo_display", parsed_options.get("prevent_cursor_from_stereo_display"), default=True)
                     self._apply_loaded_bool("show_main_canvas_limits", parsed_options.get("show_main_canvas_limits"), default=True)
                     self._apply_loaded_bool("invert_left_right", parsed_options.get("invert_left_right"), default=False)
-                    self._apply_loaded_bool("false_color_irgb", parsed_options.get("false_color_irgb"), default=False)
+                    self._apply_loaded_bool("false_color_cir", parsed_options.get("false_color_cir"), default=False)
 
             params_data = ""
             project = QgsProject.instance()
@@ -1660,6 +1664,12 @@ class QSgdSwmWindow(QMainWindow):
         if self.canvas_right:
             self.canvas_right.sync_cursor(point_xy)
 
+    def _schedule_canvases_repaint(self):
+        """Waits for rapid extent changes to settle before starting stereo renders."""
+        if self._project_sync_blocked():
+            return
+        self._canvas_view_sync_timer.start()
+
     def _sync_canvases_repaint(self):
         """
         On zoom/pan in the main canvas:
@@ -1706,9 +1716,13 @@ class QSgdSwmWindow(QMainWindow):
                 if scale_changed:
                     self._last_main_scale_for_layer_sync = float(current_scale)
                     self._last_layers_sync_signature = None
-                    self._sync_canvases_layers()
         except Exception:
             pass
+
+        # scaleChanged may have invalidated this signature before the debounced
+        # extent sync runs, so check the dirty state as well as scale deltas.
+        if scale_changed or self._last_layers_sync_signature is None:
+            self._sync_canvases_layers()
 
         self._sync_canvases_destination_crs()
         extent_changed = self._apply_stereo_canvas_extents_synced()
@@ -2339,10 +2353,10 @@ class QSgdSwmWindow(QMainWindow):
 
         # Check whether the reply belongs to SWM and is valid
         # Requests from the main QGIS screen come as PhotoRight or PhotoLeft
-        # (or IRGPhotoRight/IRGPhotoLeft when the false color option is active).
+        # (or CirPhotoRight/CirPhotoLeft when the false color option is active).
         # We use that uppercase style tag difference to filter them.
-        is_photo_left = re.search(r'STYLES=(?:IRG)?PhotoLeft', request_url) is not None
-        is_photo_right = re.search(r'STYLES=(?:IRG)?PhotoRight', request_url) is not None
+        is_photo_left = re.search(r'STYLES=(?:Cir)?PhotoLeft', request_url) is not None
+        is_photo_right = re.search(r'STYLES=(?:Cir)?PhotoRight', request_url) is not None
         is_rotation_probe = re.search(r'(?:[?&])SWM_ROTATION_PROBE=1(?:&|$)', request_url, flags=re.IGNORECASE) is not None
         if is_rotation_probe:
             return

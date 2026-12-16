@@ -62,6 +62,17 @@ class CrsPipelineTests(unittest.TestCase):
         )
         self.canvas.update_data_from_wms_header(reply)
 
+    def test_split_layout_holds_previous_frame_until_render_finishes(self):
+        self.canvas.parent = types.SimpleNamespace(stereo_id=3)
+        self.canvas.show()
+        self.app.processEvents()
+
+        self.canvas.renderStarting.emit()
+        self.assertTrue(self.canvas._render_hold_overlay.isVisible())
+
+        self.canvas.mapCanvasRefreshed.emit()
+        self.assertFalse(self.canvas._render_hold_overlay.isVisible())
+
     def convert(self, point, source, target):
         return QgsCoordinateTransform(source, target, QgsProject.instance()).transform(point)
 
